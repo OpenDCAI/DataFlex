@@ -7,7 +7,7 @@ import torch
 from transformers.trainer_utils import get_last_checkpoint
 from typing_extensions import override
 
-from dataflex.train.data.loader import SAMPLE_METADATA_KEYS, MetadataCollator, split_batch
+from dataflex.train.data.loader import MetadataCollator, split_batch
 from dataflex.train.hooks import group_by_length_requested
 from dataflex.train.lego import PlanContext, SchedulePipeline, ScoreBoard
 from dataflex.train.lego.checkpoint import dataset_identity, pipeline_state, restore_pipeline, save_atomic
@@ -241,20 +241,6 @@ class LegoTrainer(SelectTrainer):
                 "image_processor": image_processor.to_dict() if hasattr(image_processor, "to_dict") else None,
             })
         return self._lego_signature
-
-    def _set_signature_columns_if_needed(self):
-        super()._set_signature_columns_if_needed()
-        # These are consumed by the collator, before model.forward. Extending
-        # the signature covers both HF Dataset pruning and RemoveColumnsCollator.
-        self._signature_columns = list(dict.fromkeys([
-            *self._signature_columns, *SAMPLE_METADATA_KEYS, "images", "videos", "audios",
-        ]))
-
-    def _get_collator_with_removed_columns(self, data_collator, description=None):
-        if isinstance(data_collator, MetadataCollator):
-            data_collator = data_collator.collator
-        collator = super()._get_collator_with_removed_columns(data_collator, description=description)
-        return MetadataCollator(collator)
 
     @override
     def _get_train_sampler(self, train_dataset=None) -> Optional[torch.utils.data.Sampler]:
