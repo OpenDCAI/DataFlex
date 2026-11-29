@@ -91,7 +91,7 @@ class Reorder(ABC):
         from copy import deepcopy
 
         names = ("_candidate_pool", "_domain_ids", "_signals", "_order", "_cursor",
-                 "_pool", "_pending", "_call_count")
+                 "_pool", "_pending", "_call_count", "_stream_state")
         return {name: deepcopy(getattr(self, name)) for name in names if hasattr(self, name)}
 
     def load_state_dict(self, state):

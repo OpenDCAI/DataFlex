@@ -283,7 +283,7 @@ class ModelLossScoreProvider(ScoreProvider):
             batch_size=self.batch_size,
             shuffle=False,
             num_workers=self.num_workers,
-            collate_fn=self.data_collator,
+            collate_fn=_IndexedCollator(self.data_collator),
         )
         loader = self.accelerator.prepare(loader)
 

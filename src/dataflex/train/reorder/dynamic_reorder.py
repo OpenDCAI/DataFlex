@@ -4,6 +4,7 @@ import numpy as np
 import torch.distributed as dist
 
 from dataflex.core.registry import register_reorder
+from dataflex.train.hooks import SeededIndexStream
 from dataflex.utils.logging import logger
 
 from .base_reorder import Reorder
@@ -43,11 +44,14 @@ class DynamicReorder(Reorder):
         pattern_params: Optional[dict] = None,
         reorder_every: int = 1,
         consume_once: bool = True,
+        pool_scope: str = "interval",
         dataset=None,
         accelerator=None,
         data_collator=None,
         **kwargs,
     ):
+        if pool_scope not in ("interval", "pool"):
+            raise ValueError(f"pool_scope must be 'interval' or 'pool', got '{pool_scope}'")
         super().__init__(
             pattern=pattern,
             window_size=window_size,
@@ -61,6 +65,7 @@ class DynamicReorder(Reorder):
         self.score_params = dict(score_params or {})
         self.reorder_every = max(1, int(reorder_every))
         self.consume_once = bool(consume_once)
+        self.pool_scope = pool_scope
         self.dataset = dataset
         self.accelerator = accelerator
         self.data_collator = data_collator
@@ -69,10 +74,11 @@ class DynamicReorder(Reorder):
         self._pool: Optional[List[int]] = None
         self._pending: List[int] = []
         self._call_count = 0
+        self._stream_state: Optional[dict] = None
 
         logger.info(
             f"[Dataflex][Reorder] DynamicReorder({self.describe()}, score_source={score_source}, "
-            f"reorder_every={self.reorder_every}, consume_once={self.consume_once})"
+            f"pool_scope={self.pool_scope}, reorder_every={self.reorder_every}, consume_once={self.consume_once})"
         )
 
     def _ensure_provider(self):
@@ -136,6 +142,16 @@ class DynamicReorder(Reorder):
         dist.broadcast_object_list(payload, src=0)
         return payload[0] or []
 
+    def _take_seeded_interval(self, num_samples: int) -> List[int]:
+        if self.dataset is None:
+            raise ValueError("DynamicReorder(pool_scope='interval') requires a dataset when no candidate pool is set")
+        stream = SeededIndexStream(len(self.dataset), seed=self.seed)
+        if self._stream_state is not None:
+            stream.load_state_dict(self._stream_state)
+        picked = stream.take(num_samples)
+        self._stream_state = stream.state_dict()
+        return self._broadcast(picked) if (self.accelerator is not None) else picked
+
     def warmup_indices(self, num_samples: int) -> List[int]:
         """Random sample, not a scored ordering.
 
@@ -145,6 +161,13 @@ class DynamicReorder(Reorder):
         component treats warmup as a separate phase. Drawn without replacement
         and removed from the pool, so consume-once still holds.
         """
+        if self.pool_scope == "interval" and self.get_candidate_pool() is None:
+            picked = self._take_seeded_interval(num_samples)
+            logger.info(
+                f"[Dataflex][Reorder] warmup draws {len(picked)} samples from seeded index stream"
+            )
+            return picked
+
         pool = self._ensure_pool()
         rng = np.random.default_rng(self.seed)
         take = min(num_samples, len(pool))
@@ -163,6 +186,26 @@ class DynamicReorder(Reorder):
         return picked
 
     def next_indices(self, model, step_id: int, num_samples: int, **kwargs) -> List[int]:
+        if self.pool_scope == "interval" and self.get_candidate_pool() is None:
+            self._call_count += 1
+            chunk = self._take_seeded_interval(num_samples)
+            if not chunk:
+                return []
+            provider = self._ensure_provider()
+            scores = provider.scores_for(chunk, model=model, step_id=step_id)
+            is_main = self.accelerator is None or self.accelerator.is_main_process
+            ordered = self.apply(chunk, scores, ascending=getattr(provider, "ascending", None)) if is_main else None
+            ordered = self._broadcast(ordered) if (self.accelerator is not None) else (ordered or [])
+            if is_main:
+                self.log_schedule(ordered, dict(zip(chunk, scores)), tag=f"[step {step_id}]")
+                finite = [s for s in scores if np.isfinite(s)]
+                if finite:
+                    logger.info(
+                        f"[Dataflex][Reorder] step {step_id} (scope=interval): scored & ordered {len(finite)} samples "
+                        f"(min={min(finite):.4f}, mean={sum(finite) / len(finite):.4f}, max={max(finite):.4f})"
+                    )
+            return ordered
+
         self._ensure_pool()
         self._call_count += 1
 
