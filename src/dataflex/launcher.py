@@ -222,7 +222,9 @@ def launch():
         patch_get_dataset()
     elif train_type == 'dynamic_reorder':
         patch_reorder_get_dataset(cfg)
-    elif train_type == 'dynamic_lego':
+    elif train_type == 'dynamic_lego' or (
+        train_type == 'dynamic_select' and cfg.get('component_name') == 'dynamic_presel'
+    ):
         patch_lego_get_dataset()
 
     from llamafactory.train.tuner import run_exp

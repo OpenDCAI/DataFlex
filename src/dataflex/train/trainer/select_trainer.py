@@ -38,6 +38,7 @@ from typing_extensions import override
 # Registers the built-in selectors into REGISTRY as a side effect.
 import dataflex.train.selector  # noqa: F401
 from dataflex.core.registry import REGISTRY
+from dataflex.train.data.loader import SAMPLE_METADATA_KEYS, DomainLabeledDataset, MetadataCollator, split_batch
 from dataflex.train.hooks import DataflexTrainerMixin, group_by_length_requested
 from dataflex.utils.load_component import load_component
 from dataflex.utils.logging import logger
@@ -50,8 +51,12 @@ if is_datasets_available():
 
 class SelectTrainer(DataflexTrainerMixin, CustomSeq2SeqTrainer):
     def __init__(self, finetuning_args, processor=None, gen_kwargs=None, **kwargs):
-        super().__init__(finetuning_args=finetuning_args, processor=processor, gen_kwargs=gen_kwargs, **kwargs)
         name = finetuning_args.component_name
+        if name == "dynamic_presel":
+            verify_rows = kwargs.pop("verify_presel_rows", None)
+            kwargs.pop("domain_ids", None)
+            kwargs.pop("domain_names", None)
+        super().__init__(finetuning_args=finetuning_args, processor=processor, gen_kwargs=gen_kwargs, **kwargs)
         # Params of the selector (can substitute ${output_dir})
         sel_params = load_component(
             'selectors',
@@ -68,11 +73,19 @@ class SelectTrainer(DataflexTrainerMixin, CustomSeq2SeqTrainer):
             data_collator=self.data_collator,
         )
 
+        if name == "dynamic_presel":
+            if not isinstance(self.train_dataset, DomainLabeledDataset) or verify_rows is None:
+                raise ValueError("dynamic_presel requires verified, indexed training rows from the DataFlex loader")
+            self.data_collator = MetadataCollator(self.data_collator)
+            runtime.update(dataset=self.train_dataset.dataset, data_collator=self.data_collator,
+                           verify_presel_rows=verify_rows)
+            sel_params.setdefault("cache_dir", str(Path(self.args.output_dir) / "dynamic_presel"))
+            sel_params.setdefault("diagnostic_step", finetuning_args.warmup_step)
         self.selector = REGISTRY.build("selector", name, runtime=runtime, cfg=sel_params)
         if self._checkpoint_selection_stage and (
             finetuning_args.warmup_step < 0 or finetuning_args.update_step <= 0
         ):
-            raise ValueError("Adapt-inf requires warmup_step >= 0 and update_step > 0")
+            raise ValueError(f"{name} requires warmup_step >= 0 and update_step > 0")
         logger.info(f"[SelectTrainer] selector={name}, params={sel_params}")
         logger.info("[Dataflex] SelectTrainer initialized")
 
@@ -174,6 +187,12 @@ class SelectTrainer(DataflexTrainerMixin, CustomSeq2SeqTrainer):
         logger.info(
             f"[Dataflex] Model training paused, starting the {current_update_times}th dynamic data selection..."
         )
+        if step_id == getattr(self.selector, "diagnostic_step", None):
+            count = self._total_train_batch_size * fa.update_step
+            self.selector.diagnose(model, step_id, count)
+            return np.random.default_rng(step_id + 4242).choice(
+                len(self.train_dataset), count, replace=False
+            ).tolist()
         indices = self.selector.select(
             model=model,
             step_id=step_id,
@@ -201,6 +220,32 @@ class SelectTrainer(DataflexTrainerMixin, CustomSeq2SeqTrainer):
     # ------------------------------------------------------------------
     # Data loading
     # ------------------------------------------------------------------
+
+    def _set_signature_columns_if_needed(self):
+        super()._set_signature_columns_if_needed()
+        if not isinstance(self.data_collator, MetadataCollator):
+            return
+        # These are consumed by the collator, before model.forward. Extending
+        # the signature covers both HF Dataset pruning and RemoveColumnsCollator.
+        self._signature_columns = list(dict.fromkeys([
+            *self._signature_columns, *SAMPLE_METADATA_KEYS, "images", "videos", "audios",
+        ]))
+
+    def _get_collator_with_removed_columns(self, data_collator, description=None):
+        if not isinstance(data_collator, MetadataCollator):
+            return super()._get_collator_with_removed_columns(data_collator, description=description)
+        collator = super()._get_collator_with_removed_columns(data_collator.collator, description=description)
+        return MetadataCollator(collator)
+
+    @override
+    def training_step(self, model, inputs, num_items_in_batch=None):
+        observe = getattr(self.selector, "observe_trained", None)
+        if observe is None:
+            return super().training_step(model, inputs, num_items_in_batch=num_items_in_batch)
+        model_inputs, metadata = split_batch(inputs)
+        loss = super().training_step(model, model_inputs, num_items_in_batch=num_items_in_batch)
+        observe(metadata["idx"])
+        return loss
 
     @override
     def _get_train_sampler(self, train_dataset=None) -> Optional[torch.utils.data.Sampler]:
@@ -347,7 +392,11 @@ class SelectTrainer(DataflexTrainerMixin, CustomSeq2SeqTrainer):
         previous_skip = self.args.ignore_data_skip
         self.args.ignore_data_skip = True
         try:
-            return super().train(*args, **kwargs)
+            result = super().train(*args, **kwargs)
+            finish = getattr(self.selector, "finish_training", None)
+            if finish is not None:
+                finish()
+            return result
         finally:
             self.args.ignore_data_skip = previous_skip
 

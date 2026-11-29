@@ -48,16 +48,24 @@ def task_scores(ratios, tasks, count):
 
 @register_selector("dynamic_presel")
 class DynamicPreSel(Selector):
+    checkpoint_stage = True
+
     def __init__(self, dataset, accelerator, data_collator, cache_dir, artifacts, diagnostic_step=22,
-                 cutoff_len=2048, seed=42):
+                 cutoff_len=2048, seed=42, verify_presel_rows=None, allow_cross_round_overlap=False):
         super().__init__(dataset, accelerator, data_collator, cache_dir)
         self.seed, self.diagnostic_step, self.cutoff_len = seed, diagnostic_step, cutoff_len
+        if not isinstance(allow_cross_round_overlap, bool):
+            raise ValueError("allow_cross_round_overlap must be a boolean")
+        self.allow_cross_round_overlap = allow_cross_round_overlap
         root = Path(artifacts)
         manifest_path = root / "manifest.json"
         self.identity = file_fingerprint(manifest_path)
         meta = json.loads(manifest_path.read_text())
         if meta["version"] != 1 or meta["rows"] != len(dataset):
             raise ValueError("PreSel cache does not match the processed dataset size")
+        if verify_presel_rows is None:
+            raise ValueError("Dynamic PreSel requires row-order verification from the indexed data loader")
+        verify_presel_rows(dataset, meta)
         for name in ("ranks.npz", "reference.json"):
             if file_fingerprint(root / name) != meta["files"][name]:
                 raise ValueError(f"PreSel artifact changed: {name}")
@@ -73,6 +81,28 @@ class DynamicPreSel(Selector):
         self.previous_candidates = []
         self.logs = Path(cache_dir)
         self.logs.mkdir(exist_ok=True, parents=True)
+
+    def checkpoint_signature(self):
+        return {"artifacts": self.identity, "cutoff_len": self.cutoff_len, "seed": self.seed,
+                "diagnostic_step": self.diagnostic_step, "allow_cross_round_overlap": self.allow_cross_round_overlap}
+
+    def export_checkpoint_state(self, **kwargs):
+        # The standalone trainer stores a JSON cursor per rank. Serialize only active IDs.
+        state = self.state_dict()
+        for key in ("seen", "interval", "previous_interval"):
+            state[key] = state[key].nonzero().flatten().tolist()
+        return state
+
+    def restore_checkpoint_state(self, state, **kwargs):
+        state = dict(state)
+        for key in ("seen", "interval", "previous_interval"):
+            ids = torch.as_tensor(state[key], dtype=torch.long)
+            if ids.ndim != 1 or ((ids < 0) | (ids >= len(self.dataset))).any():
+                raise ValueError(f"Invalid PreSel checkpoint row IDs in {key}")
+            mask = torch.zeros_like(self.seen)
+            mask[ids] = 1
+            state[key] = mask
+        self.load_state_dict(state)
 
     def observe_trained(self, ids):
         self.interval[torch.as_tensor(ids).detach().cpu().long().reshape(-1)] = 1
@@ -148,7 +178,7 @@ class DynamicPreSel(Selector):
         capacity = np.bincount(self.task[ordered], minlength=len(weights))
         quotas = allocate(weights, capacity, budget)
         report = dict(step=step_id, budget=budget, tasks=self.task_names, mean_irs=means.tolist(),
-                      quotas=quotas.tolist(), **coverage)
+                      quotas=quotas.tolist(), allow_cross_round_overlap=self.allow_cross_round_overlap, **coverage)
         if self.accelerator.is_main_process:
             np.savez_compressed(self.logs / f"irs_{step_id}.npz", idx=ref_ids, irs=ratios)
         return ratios, tasks, capacity, ordered, quotas, report
@@ -187,6 +217,9 @@ class DynamicPreSel(Selector):
             sizes = np.array([len(c) for c in clusters])
             counts = allocate(sizes, sizes, quotas[self.task[group[0]]])
             for ids, n in zip(clusters, counts):
+                if self.allow_cross_round_overlap:
+                    selected.extend(ids[:n].tolist())
+                    continue
                 fresh = ids[~seen[ids]][:n]
                 selected.extend(fresh.tolist())
                 selected.extend(ids[seen[ids]][:n-len(fresh)].tolist())

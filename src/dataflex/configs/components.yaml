@@ -186,6 +186,13 @@ selectors:
       # Scoring is batch-invariant, so this only trades memory for speed.
       score_batch_size: 8
 
+  dynamic_presel:
+    params:
+      artifacts: data/dynamic_presel  # Directory produced by prepare_dynamic_presel.
+      allow_cross_round_overlap: false
+      cutoff_len: 2048
+      seed: 42
+
   delta_loss:
     name: delta_loss
     params:
