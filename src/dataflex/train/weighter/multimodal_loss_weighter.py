@@ -1,54 +1,28 @@
 """多模态 Loss 重加权: s = L(R|Q,I)，一次有图前向。
 
-和 DeltaLoss 结构相同但只做一次有图前向，不含 _strip_vision。
-高 loss 的样本权重更大（linupper 上权）。
+默认在每个更新区间边界仅对下一轮即将训练的样本子集（如 3%）前向打分并归一化
+（norm_scope="interval"），同时支持 "pool" / "batch" / "none" 四种归一化范围。
 """
 
-import hashlib
-import math
 import os
-from typing import Any, Optional, Union
+from typing import Optional
 
+import numpy as np
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
-from torch import nn
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import DataLoader
 
-from dataflex.train.data.loader import split_batch
 from dataflex.core.registry import register_weighter
+from dataflex.train.data.loader import split_batch
 from dataflex.utils.logging import logger
-from .base_weighter import IndexedWeightLifecycle, Weighter
-
-IGNORE_INDEX = -100
-
-
-def _sample_keys(batch):
-    """每个样本的 16 字节摘要：去 padding 的 input_ids + 该样本图像（pixel_values 按样本排列时）。"""
-    ids, am = batch["input_ids"], batch.get("attention_mask")
-    pv = batch.get("pixel_values")
-    per_sample_img = pv is not None and pv.dim() == 4 and pv.size(0) == ids.size(0)
-    keys = []
-    for i in range(ids.size(0)):
-        h = hashlib.blake2b(digest_size=16)
-        row = ids[i][am[i].bool()] if am is not None else ids[i]
-        h.update(row.long().cpu().numpy().tobytes())
-        if per_sample_img:
-            h.update(pv[i].to(torch.bfloat16).view(torch.int16).cpu().numpy().tobytes())
-        keys.append(h.digest())
-    return keys
-
-
-class _IndexedDataset(Dataset):
-    """按 order 依次返回 (原始 idx, 主样本)。"""
-    def __init__(self, dataset, order):
-        self.dataset = dataset
-        self.order = order
-    def __len__(self):
-        return len(self.order)
-    def __getitem__(self, i):
-        idx = self.order[i]
-        return idx, self.dataset[idx]
+from .base_weighter import (
+    IGNORE_INDEX,
+    IndexedSubsetDataset,
+    IndexedWeightLifecycle,
+    Weighter,
+    sample_keys,
+)
 
 
 @register_weighter("multimodal_loss")
@@ -60,19 +34,21 @@ class MultimodalLossWeighter(IndexedWeightLifecycle, Weighter):
         dataset=None,
         data_collator=None,
         accelerator=None,
-        refresh_interval: int = 244,
+        refresh_interval: int = 142,
         delta: float = 1.0,
         r: float = 1.0,
         clip_quantile: float = 0.01,
         score_batch_size: int = 8,
         score_num_workers: int = 4,
         loss_reduction: str = "sample",
+        norm_scope: str = "interval",
         cache_dir: Optional[str] = None,
         **kwargs,
     ):
         super().__init__(**kwargs)
-        if dataset is None or data_collator is None:
-            raise ValueError("MultimodalLossWeighter requires dataset and data_collator.")
+        self.norm_scope = self.validate_norm_scope(norm_scope)
+        if self.norm_scope in ("interval", "pool") and (dataset is None or data_collator is None):
+            raise ValueError("MultimodalLossWeighter requires dataset and data_collator for interval/pool scoring.")
         self.dataset = dataset
         self.data_collator = data_collator
         self.accelerator = accelerator
@@ -89,32 +65,76 @@ class MultimodalLossWeighter(IndexedWeightLifecycle, Weighter):
         self._weight_map = {}
         self._last_refresh_step = -1
         self._order = None
-        logger.info(f"[MultimodalLoss] refresh_interval={refresh_interval}, delta={delta}")
+        logger.info(
+            f"[MultimodalLoss] refresh_interval={self.refresh_interval}, delta={delta}, norm_scope={self.norm_scope}"
+        )
+
+    def _batch_score_to_weights(self, scores: torch.Tensor) -> torch.Tensor:
+        device = scores.device
+        dtype = scores.dtype
+        if dist.is_available() and dist.is_initialized():
+            world = dist.get_world_size()
+            rank = dist.get_rank()
+            bufs = [torch.zeros_like(scores) for _ in range(world)]
+            dist.all_gather(bufs, scores.detach())
+            gathered = torch.cat(bufs, dim=0).float()
+        else:
+            rank = 0
+            gathered = scores.detach().float()
+
+        valid = torch.isfinite(gathered)
+        if not valid.any():
+            return torch.ones_like(scores)
+        lo = torch.quantile(gathered[valid], self.clip_quantile).item()
+        hi = torch.quantile(gathered[valid], 1.0 - self.clip_quantile).item()
+        denom = max(hi - lo, 1e-6)
+        s = gathered.clamp(lo, hi)
+        x = 2.0 * self.delta * s / denom - self.delta * (hi + lo) / denom
+        x = torch.minimum(x + self.delta, self.delta * torch.ones_like(x))
+        w = torch.exp((x - x[valid].max()) / self.r)
+        if self.norm_scope == "batch":
+            w = w / w[valid].mean().clamp_min(1e-12)
+        w[~valid] = 1.0
+        bsz = scores.numel()
+        return w[rank * bsz : (rank + 1) * bsz].to(device=device, dtype=dtype)
+
+    def get_sample_weights(self, losses, *, ctx=None, model=None, inputs=None):
+        if (not torch.is_tensor(losses)) or losses.dim() == 0:
+            return None
+        losses = losses.view(-1)
+        if self.norm_scope in ("batch", "none") and self.W is None:
+            with torch.no_grad():
+                w = self._batch_score_to_weights(losses.detach())
+        else:
+            w = self._batch_weights(inputs, losses, sample_keys)
+        return self._apply_loss_reduction_weights(w, losses, inputs)
 
     def get_weighted_loss(self, losses, *, ctx=None, model=None, inputs=None):
         if (not torch.is_tensor(losses)) or losses.dim() == 0:
             return losses
         losses = losses.view(-1)
-        w = self._batch_weights(inputs, losses, _sample_keys)
-        if self.loss_reduction == "token":
-            n = (inputs["labels"][..., 1:] != IGNORE_INDEX).sum(dim=1).to(losses.dtype)
-            return torch.sum(w * losses * n) / n.sum().clamp_min(1)
+        w = self.get_sample_weights(losses, ctx=ctx, model=model, inputs=inputs)
         return torch.mean(w * losses)
 
     @torch.no_grad()
     def _refresh(self, ctx, model, step):
-        score = self._source_scores("loss_full")
+        target_pos, ref_pos = self._resolve_target_scope(ctx)
+        score = self._source_scores("loss_full", positions=target_pos)
         if score is not None:
-            self.W = self._score_to_weight(score)
+            self.W = self._score_to_weight_table(
+                score, ref_pos, delta=self.delta, r=self.r, clip_quantile=self.clip_quantile
+            )
             self._weight_map = {}
-            self._log_and_save(step, score)
+            self._log_and_save(step, score, ref_pos)
             return
+
         acc = ctx.accelerator
         n = len(self.dataset)
-        order = self._get_length_order()
+        order = self._get_length_order(target_pos)
         loader = DataLoader(
-            _IndexedDataset(self.dataset, order),
-            batch_size=self.score_batch_size, shuffle=False,
+            IndexedSubsetDataset(self.dataset, order),
+            batch_size=self.score_batch_size,
+            shuffle=False,
             num_workers=self.score_num_workers,
             collate_fn=lambda items: {
                 "idx": torch.tensor([it[0] for it in items], dtype=torch.long),
@@ -123,7 +143,7 @@ class MultimodalLossWeighter(IndexedWeightLifecycle, Weighter):
         )
         loader = acc.prepare(loader)
 
-        logger.info(f"[MultimodalLoss] step {step}: scoring {n} samples")
+        logger.info(f"[MultimodalLoss] step {step}: scoring {len(order)}/{n} samples (norm_scope={self.norm_scope})")
         was_training = model.training
         model.eval()
         idx_l, key_l, loss_l = [], [], []
@@ -132,7 +152,6 @@ class MultimodalLossWeighter(IndexedWeightLifecycle, Weighter):
             inputs, _ = split_batch(main)
             inputs.pop("labels", None)
             logits = model(**inputs, use_cache=False).logits
-            # per-sample answer-token-mean CE
             shift_logits, shift_labels = logits[:, :-1], main["labels"][:, 1:]
             per_loss = []
             for i in range(logits.size(0)):
@@ -144,45 +163,41 @@ class MultimodalLossWeighter(IndexedWeightLifecycle, Weighter):
             loss_l.append(torch.stack(per_loss))
             idx_l.append(batch["idx"])
             if "idx" not in main:
-                key_l.append(torch.frombuffer(bytearray(b"".join(_sample_keys(main))), dtype=torch.uint8)
-                             .view(-1, 16).to(acc.device))
+                key_l.append(
+                    torch.frombuffer(bytearray(b"".join(sample_keys(main))), dtype=torch.uint8)
+                    .view(-1, 16)
+                    .to(acc.device)
+                )
         if was_training:
             model.train()
-        torch.cuda.empty_cache()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
-        all_idx = acc.gather(torch.cat(idx_l)).cpu()
-        all_keys = acc.gather(torch.cat(key_l)).cpu().numpy() if key_l else None
-        vals = acc.gather(torch.cat(loss_l)).float().cpu()
-        score = torch.full((n,), float("nan"))
-        score[all_idx] = vals
+        score, valid_idx, all_keys = self._gather_scored_batches(acc, idx_l, loss_l, key_l, n)
+        self.W = self._score_to_weight_table(
+            score, ref_pos, delta=self.delta, r=self.r, clip_quantile=self.clip_quantile
+        )
+        self._weight_map = (
+            {k.tobytes(): float(self.W[i]) for k, i in zip(all_keys, valid_idx.tolist())}
+            if all_keys is not None
+            else {}
+        )
+        self._log_and_save(step, score, ref_pos)
 
-        self.W = self._score_to_weight(score)
-        self._weight_map = ({k.tobytes(): float(self.W[i]) for k, i in zip(all_keys, all_idx.tolist())}
-                            if all_keys is not None else {})
-        self._log_and_save(step, score)
-
-    def _log_and_save(self, step, score):
+    def _log_and_save(self, step, score, ref_pos):
         if not dist.is_initialized() or dist.get_rank() == 0:
-            v = torch.isfinite(score)
-            logger.info(f"[MultimodalLoss] step {step}: valid={int(v.sum())}/{len(score)}, "
-                        f"L(Q,I) mean={score[v].mean():.4f}, weight [{self.W.min():.3f}, {self.W.max():.3f}]")
+            ref_t = torch.from_numpy(np.asarray(ref_pos, dtype=np.int64))
+            v = torch.isfinite(score[ref_t])
+            ref_w = self.W[ref_t]
+            logger.info(
+                f"[MultimodalLoss] step {step} (scope={self.norm_scope}): "
+                f"valid={int(v.sum())}/{len(ref_t)} (pool={len(score)}), "
+                f"L(Q,I) mean={score[ref_t][v].mean():.4f}, "
+                f"weight [{ref_w.min():.3f}, {ref_w.max():.3f}] (mean={ref_w.mean():.4f})"
+            )
             if self.cache_dir:
                 os.makedirs(self.cache_dir, exist_ok=True)
-                torch.save({"step": step, "score": score, "weight": self.W},
-                            os.path.join(self.cache_dir, f"refresh_step{step}.pt"))
-
-    def _score_to_weight(self, score):
-        valid = torch.isfinite(score)
-        if not valid.any():
-            raise ValueError("Cannot refresh weights: no finite answer-token losses")
-        s = score.clone()
-        lo = torch.quantile(s[valid], self.clip_quantile).item()
-        hi = torch.quantile(s[valid], 1 - self.clip_quantile).item()
-        s = s.clamp(lo, hi)
-        denom = max(hi - lo, 1e-6)
-        x = 2 * self.delta * s / denom - self.delta * (hi + lo) / denom
-        x = torch.minimum(x + self.delta, self.delta * torch.ones_like(x))
-        w = torch.exp((x - x[valid].max()) / self.r)
-        w = w / w[valid].mean()
-        w[~valid] = 1.0
-        return w
+                torch.save(
+                    {"step": step, "score": score, "weight": self.W, "norm_scope": self.norm_scope},
+                    os.path.join(self.cache_dir, f"refresh_step{step}.pt"),
+                )
