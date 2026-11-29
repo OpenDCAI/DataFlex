@@ -211,9 +211,9 @@ class SchedulePipeline:
 
             bucket = f"{family}s" if not family.endswith("s") else family
             params = load_component(bucket, components_cfg_file, component_name, runtime_vars={})
-            if family == "selector" and component_name == "dynamic_presel" and "warmup_step" in entry:
+            if family == "mixer" and component_name == "odm" and params.get("warmup_steps") is None:
                 params = dict(params)
-                params.setdefault("diagnostic_step", int(entry["warmup_step"]))
+                params["warmup_steps"] = int(entry.get("warmup_step", 0) or 0)
 
             # Give each stage its own cache directory. Selectors cache by
             # `step_{id}.json` alone, so a component reused across pipelines — or

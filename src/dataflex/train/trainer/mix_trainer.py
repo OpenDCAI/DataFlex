@@ -72,6 +72,8 @@ class MixTrainer(DataflexTrainerMixin, CustomSeq2SeqTrainer):
                 name,
                 runtime_vars={}
             )
+            if name == "odm" and sel_params.get("warmup_steps") is None:
+                sel_params["warmup_steps"] = int(finetuning_args.warmup_step or 0)
             sel_params["mixture_manager"] = self.mixture_manager
             runtime = dict(
                 dataset=self.train_dataset,

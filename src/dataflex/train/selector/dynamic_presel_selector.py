@@ -50,7 +50,7 @@ def task_scores(ratios, tasks, count):
 class DynamicPreSel(Selector):
     checkpoint_stage = True
 
-    def __init__(self, dataset, accelerator, data_collator, cache_dir, artifacts, diagnostic_step=22,
+    def __init__(self, dataset, accelerator, data_collator, cache_dir, artifacts, diagnostic_step=None,
                  cutoff_len=2048, seed=42, verify_presel_rows=None, allow_cross_round_overlap=False):
         super().__init__(dataset, accelerator, data_collator, cache_dir)
         self.seed, self.diagnostic_step, self.cutoff_len = seed, diagnostic_step, cutoff_len

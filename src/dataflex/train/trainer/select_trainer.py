@@ -80,7 +80,6 @@ class SelectTrainer(DataflexTrainerMixin, CustomSeq2SeqTrainer):
             runtime.update(dataset=self.train_dataset.dataset, data_collator=self.data_collator,
                            verify_presel_rows=verify_rows)
             sel_params.setdefault("cache_dir", str(Path(self.args.output_dir) / "dynamic_presel"))
-            sel_params.setdefault("diagnostic_step", finetuning_args.warmup_step)
         self.selector = REGISTRY.build("selector", name, runtime=runtime, cfg=sel_params)
         if self._checkpoint_selection_stage and (
             finetuning_args.warmup_step < 0 or finetuning_args.update_step <= 0

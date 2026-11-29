@@ -9,7 +9,7 @@ import os
 
 @register_mixer("odm")
 class ODMMixer(Mixer):
-    def __init__(self, mixture_manager, alpha=0.90, warmup_steps=2000, output_dir=None, 
+    def __init__(self, mixture_manager, alpha=0.90, warmup_steps=None, output_dir=None, 
                  accelerator=None, initial_proportions=None,
                  reward_update_mode: str = "per_step_domain", **kwargs):
         """
@@ -21,7 +21,7 @@ class ODMMixer(Mixer):
         Args:
             mixture_manager: The mixture manager object
             alpha: Smoothing factor for moving average
-            warmup_steps: Number of warmup steps with initial proportions
+            warmup_steps: Number of warmup steps before dynamic updates; None/0 inherits outer warmup_step
             output_dir: Output directory for saving weight logs
             accelerator: Accelerator object for distributed training
             initial_proportions: Initial domain proportions. If None, uses uniform distribution.
@@ -36,7 +36,7 @@ class ODMMixer(Mixer):
                 f"reward_update_mode must be 'per_step_domain' or 'legacy_last_batch', got '{reward_update_mode}'"
             )
         self.alpha = float(alpha)
-        self.warmup_steps = int(warmup_steps)
+        self.warmup_steps = int(0 if warmup_steps is None else warmup_steps)
         self.output_dir = output_dir
         self.accelerator = accelerator
         self.reward_update_mode = reward_update_mode
@@ -226,11 +226,11 @@ class ODMMixer(Mixer):
                 mean_loss = float(loss_sum[domain_id] / counts[domain_id])
                 self._update_reward_from_batch(mean_loss, domain_id)
 
-        # Co-evolve internal sampling policy in memory at every post-warmup step
-        # (matching original ODM Algorithm 1, zero DataLoader rebuild cost) so
-        # `1 / prob` smoothly tracks the stationary fixed point without cross-interval ping-pong.
-        if self.reward_update_mode == "per_step_domain" and self._step_counter > self.warmup_steps:
-            self._update_policy(self._step_counter - self.warmup_steps)
+        # Co-evolve internal sampling policy in memory once warmup completes
+        # (`_step_counter >= warmup_steps`, so after 22 warmup steps `step=22`
+        # already holds an actively updated policy) without rebuilding DataLoader.
+        if self.reward_update_mode == "per_step_domain" and self._step_counter >= max(1, self.warmup_steps):
+            self._update_policy(self._step_counter)
 
     def update_domain_losses(self, per_sample_losses, domain_ids, *, sync_step: bool = True) -> None:
         """Accumulate detached per-sample losses grouped by true sample `domain_id`.
@@ -288,8 +288,11 @@ class ODMMixer(Mixer):
         if self.reward_update_mode == "per_step_domain" and np.any(self._pending_count > 0):
             self._flush_pending_domain_rewards()
 
-        if step_id <= self.warmup_steps:
-            logger.info(f"[ODMMixer] Step {step_id} (warmup): Using initial proportions")
+        if step_id < self.warmup_steps:
+            logger.info(f"[ODMMixer] Step {step_id} (< warmup_steps={self.warmup_steps}): Using initial proportions")
+            return self.initial_proportions.copy()
+        if self.reward_update_mode == "per_step_domain" and np.all(self._domain_seen == 0):
+            logger.info(f"[ODMMixer] Step {step_id}: no domain losses observed yet; keeping initial proportions")
             return self.initial_proportions.copy()
         
         logger.info(f"[ODMMixer] Step {step_id}: Updating domain weights with ODM (mode={self.reward_update_mode})")
@@ -305,8 +308,9 @@ class ODMMixer(Mixer):
                 logger.info(f"[ODMMixer] Updated reward for '{domain_name}': "
                            f"loss={prev_loss:.4f}, R̂={self.estimated_rewards[prev_domain_id]:.4f}")
         
-        # Update policy using Exp3
-        self._update_policy(step_id - self.warmup_steps)
+        # Update policy using Exp3 (`t` is total steps observed so step=22 already exploits warmup rewards)
+        effective_t = max(1, self._step_counter if self.reward_update_mode == "per_step_domain" else step_id)
+        self._update_policy(effective_t)
         
         # Validate and normalize
         if np.any(~np.isfinite(self.domain_weights)):
