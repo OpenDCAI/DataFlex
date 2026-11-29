@@ -4,12 +4,14 @@ from .base_mixer import Mixer
 
 import numpy as np
 import torch
+import torch.distributed as dist
 import os
 
 @register_mixer("odm")
 class ODMMixer(Mixer):
     def __init__(self, mixture_manager, alpha=0.90, warmup_steps=2000, output_dir=None, 
-                 accelerator=None, initial_proportions=None, **kwargs):
+                 accelerator=None, initial_proportions=None,
+                 reward_update_mode: str = "per_step_domain", **kwargs):
         """
         Initialize Online Data Mixing (ODM) Mixer based on Multi-Armed Bandits (Exp3).
         
@@ -23,14 +25,21 @@ class ODMMixer(Mixer):
             output_dir: Output directory for saving weight logs
             accelerator: Accelerator object for distributed training
             initial_proportions: Initial domain proportions. If None, uses uniform distribution.
+            reward_update_mode: 'per_step_domain' (default: zero-overhead per-sample domain-grouped
+                EMA at every optimizer step) or 'legacy_last_batch' (single scalar batch at mix()).
             reward_scale: Scale factor for loss values to amplify signal
             min_exploration_rate: Minimum exploration rate to maintain algorithm sensitivity
         """
         super().__init__(mixture_manager)
+        if reward_update_mode not in ("per_step_domain", "legacy_last_batch"):
+            raise ValueError(
+                f"reward_update_mode must be 'per_step_domain' or 'legacy_last_batch', got '{reward_update_mode}'"
+            )
         self.alpha = float(alpha)
         self.warmup_steps = int(warmup_steps)
         self.output_dir = output_dir
         self.accelerator = accelerator
+        self.reward_update_mode = reward_update_mode
         
         # Reward scaling to amplify loss signal for better differentiation
         self.reward_scale = float(kwargs.get('reward_scale', 15.0))
@@ -66,14 +75,21 @@ class ODMMixer(Mixer):
         
         # Estimated rewards (moving average, NOT cumulative sum)
         self.estimated_rewards = np.zeros(self.k)
+        self._domain_seen = np.zeros(self.k, dtype=np.int64)
+        self._step_counter = 0
+        self._pending_loss_sum = np.zeros(self.k, dtype=np.float64)
+        self._pending_count = np.zeros(self.k, dtype=np.float64)
         
         # Exploration rate ε_t
         self.exploration_rate = 1.0 / self.k
         
-        # Track previous batch info for reward computation
+        # Track previous batch info for legacy_last_batch reward computation
         self.prev_batch_info = None
         
-        logger.info(f"[ODMMixer] Initialized: K={self.k}, alpha={self.alpha}, warmup={self.warmup_steps}")
+        logger.info(
+            f"[ODMMixer] Initialized: K={self.k}, alpha={self.alpha}, warmup={self.warmup_steps}, "
+            f"mode={self.reward_update_mode}"
+        )
         logger.info(f"[ODMMixer] Scaling: reward_scale={self.reward_scale}, min_eps={self.min_exploration_rate}")
         logger.info(f"[ODMMixer] Domain names: {self.mixture_manager.names}")
     
@@ -162,15 +178,97 @@ class ODMMixer(Mixer):
             return
         
         # CRITICAL: Moving average update (not cumulative sum!)
-        # This is the core innovation of ODM over standard Exp3
-        old_estimate = self.estimated_rewards[domain_id]
-        new_estimate = self.alpha * old_estimate + (1.0 - self.alpha) * importance_weighted_reward
+        # In `per_step_domain` mode, all observed domains update each step using
+        # the Rao-Blackwellized expected step size `prob * (1 - alpha)` of ODM's
+        # single-arm bandit rule (preserving the exact fixed point `reward / prob`
+        # without `1 / small_prob` overshoot), with unbiased first-step init.
+        if self.reward_update_mode == "per_step_domain":
+            if self._domain_seen[domain_id] == 0:
+                new_estimate = importance_weighted_reward
+            else:
+                step_lr = prob * (1.0 - self.alpha)
+                old_estimate = self.estimated_rewards[domain_id]
+                new_estimate = (1.0 - step_lr) * old_estimate + step_lr * importance_weighted_reward
+        else:
+            old_estimate = self.estimated_rewards[domain_id]
+            new_estimate = self.alpha * old_estimate + (1.0 - self.alpha) * importance_weighted_reward
         
         # Validate and clip for numerical stability
         if np.isfinite(new_estimate):
             self.estimated_rewards[domain_id] = np.clip(new_estimate, -10000.0, 10000.0)
+            self._domain_seen[domain_id] += 1
         else:
             logger.warning(f"[ODMMixer] Invalid new_estimate for domain {domain_id}, keeping old value")
+
+    def _flush_pending_domain_rewards(self) -> None:
+        """Synchronize accumulated micro-batch per-domain losses across ranks and co-evolve policy."""
+        loss_sum = self._pending_loss_sum.copy()
+        counts = self._pending_count.copy()
+        self._pending_loss_sum.fill(0.0)
+        self._pending_count.fill(0.0)
+
+        if dist.is_available() and dist.is_initialized():
+            device = (
+                self.accelerator.device
+                if (self.accelerator is not None and getattr(self.accelerator, "device", None) is not None)
+                else (torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu"))
+            )
+            stats = torch.tensor(np.stack([loss_sum, counts], axis=0), dtype=torch.float64, device=device)
+            dist.all_reduce(stats, op=dist.ReduceOp.SUM)
+            loss_sum, counts = stats[0].cpu().numpy(), stats[1].cpu().numpy()
+
+        if not np.any(counts > 0):
+            return
+
+        self._step_counter += 1
+        for domain_id in range(self.k):
+            if counts[domain_id] > 0:
+                mean_loss = float(loss_sum[domain_id] / counts[domain_id])
+                self._update_reward_from_batch(mean_loss, domain_id)
+
+        # Co-evolve internal sampling policy in memory at every post-warmup step
+        # (matching original ODM Algorithm 1, zero DataLoader rebuild cost) so
+        # `1 / prob` smoothly tracks the stationary fixed point without cross-interval ping-pong.
+        if self.reward_update_mode == "per_step_domain" and self._step_counter > self.warmup_steps:
+            self._update_policy(self._step_counter - self.warmup_steps)
+
+    def update_domain_losses(self, per_sample_losses, domain_ids, *, sync_step: bool = True) -> None:
+        """Accumulate detached per-sample losses grouped by true sample `domain_id`.
+
+        Eliminates both `domain_id[0]` mixed-batch misattribution and the loss of
+        the first `update_step - 1` steps per interval, with zero extra model forwards.
+        """
+        if per_sample_losses is None or domain_ids is None:
+            return
+        losses_np = (
+            per_sample_losses.detach().float().cpu().numpy().reshape(-1)
+            if torch.is_tensor(per_sample_losses)
+            else np.asarray(per_sample_losses, dtype=np.float64).reshape(-1)
+        )
+        domains_np = (
+            domain_ids.detach().long().cpu().numpy().reshape(-1)
+            if torch.is_tensor(domain_ids)
+            else np.asarray(domain_ids, dtype=np.int64).reshape(-1)
+        )
+        if self.reward_update_mode == "legacy_last_batch":
+            if losses_np.size and domains_np.size:
+                finite = np.isfinite(losses_np)
+                if finite.any():
+                    self.update_batch_info(float(losses_np[finite].mean()), int(domains_np[0]))
+            return
+
+        n = min(len(losses_np), len(domains_np))
+        if n > 0:
+            losses_np, domains_np = losses_np[:n], domains_np[:n]
+            valid = np.isfinite(losses_np) & (domains_np >= 0) & (domains_np < self.k)
+            if valid.any():
+                v_dom = domains_np[valid]
+                v_loss = losses_np[valid].astype(np.float64)
+                self._pending_loss_sum += np.bincount(v_dom, weights=v_loss, minlength=self.k)
+                self._pending_count += np.bincount(v_dom, minlength=self.k)
+
+        if sync_step:
+            self._flush_pending_domain_rewards()
     
     def mix(self, model, step_id: int, **kwargs) -> np.ndarray:
         """
@@ -186,20 +284,22 @@ class ODMMixer(Mixer):
         """
         output_dir = kwargs.get('output_dir', self.output_dir)
         
-        # Warmup phase: use initial proportions
+        # Warmup phase: use initial proportions (while per-step EMA already observes warmup/transition losses)
+        if self.reward_update_mode == "per_step_domain" and np.any(self._pending_count > 0):
+            self._flush_pending_domain_rewards()
+
         if step_id <= self.warmup_steps:
             logger.info(f"[ODMMixer] Step {step_id} (warmup): Using initial proportions")
             return self.initial_proportions.copy()
         
-        logger.info(f"[ODMMixer] Step {step_id}: Updating domain weights with ODM")
+        logger.info(f"[ODMMixer] Step {step_id}: Updating domain weights with ODM (mode={self.reward_update_mode})")
         
-        # Update reward from previous training batch
-        if self.prev_batch_info is not None:
+        # Legacy single-batch mode: update reward only from the last recorded batch
+        if self.reward_update_mode == "legacy_last_batch" and self.prev_batch_info is not None:
             prev_loss = self.prev_batch_info.get('loss')
             prev_domain_id = self.prev_batch_info.get('domain_id')
             
             if prev_loss is not None and prev_domain_id is not None:
-                # Update reward using moving average (ODM's key innovation)
                 self._update_reward_from_batch(prev_loss, prev_domain_id)
                 domain_name = self.mixture_manager.names[prev_domain_id]
                 logger.info(f"[ODMMixer] Updated reward for '{domain_name}': "
@@ -220,7 +320,10 @@ class ODMMixer(Mixer):
         logger.info(f"[ODMMixer] ε_t={self.exploration_rate:.6f}")
         logger.info(f"[ODMMixer] Updated domain weights:")
         for i, name in enumerate(self.mixture_manager.names):
-            logger.info(f"  {name}: {self.domain_weights[i]:.4f} (R̂={self.estimated_rewards[i]:.4f})")
+            logger.info(
+                f"  {name}: {self.domain_weights[i]:.4f} "
+                f"(R̂={self.estimated_rewards[i]:.4f}, updates={int(self._domain_seen[i])})"
+            )
         
         # Save weights
         if output_dir is not None:
@@ -230,13 +333,16 @@ class ODMMixer(Mixer):
     
     def update_batch_info(self, batch_loss, domain_id):
         """
-        Store batch information for next reward update.
-        Should be called from trainer after each training step.
-        
-        Args:
-            batch_loss: Training loss from the batch
-            domain_id: Domain ID of the sampled batch
+        Backward-compatible scalar batch feedback hook.
+
+        In `per_step_domain` mode, updates that domain's EMA immediately if
+        `update_domain_losses` was not already used; in `legacy_last_batch`
+        mode, stores only the latest batch until `mix()` runs.
         """
+        if self.reward_update_mode == "per_step_domain":
+            if batch_loss is not None and domain_id is not None:
+                self.update_domain_losses([float(batch_loss)], [int(domain_id)], sync_step=True)
+            return
         self.prev_batch_info = {
             'loss': batch_loss,
             'domain_id': domain_id
@@ -263,8 +369,10 @@ class ODMMixer(Mixer):
                 "domain_names": self.mixture_manager.names,
                 "domain_weights": self.domain_weights.tolist(),
                 "estimated_rewards": self.estimated_rewards.tolist(),
+                "domain_updates": self._domain_seen.tolist(),
                 "exploration_rate": float(self.exploration_rate),
                 "alpha": self.alpha,
+                "reward_update_mode": self.reward_update_mode,
             }
             
             with open(weights_file, 'a') as f:
@@ -287,10 +395,15 @@ class ODMMixer(Mixer):
                 "warmup_steps": self.warmup_steps,
                 "reward_scale": self.reward_scale,
                 "min_exploration_rate": self.min_exploration_rate,
+                "reward_update_mode": self.reward_update_mode,
             },
             "initial_proportions": self.initial_proportions.copy(),
             "domain_weights": self.domain_weights.copy(),
             "estimated_rewards": self.estimated_rewards.copy(),
+            "domain_seen": self._domain_seen.copy(),
+            "step_counter": int(self._step_counter),
+            "pending_loss_sum": self._pending_loss_sum.copy(),
+            "pending_count": self._pending_count.copy(),
             "exploration_rate": float(self.exploration_rate),
             "prev_batch_info": None if self.prev_batch_info is None else dict(self.prev_batch_info),
         }
@@ -302,7 +415,9 @@ class ODMMixer(Mixer):
             raise ValueError("Unsupported ODM checkpoint schema")
         if state.get("domain_names") != expected["domain_names"]:
             raise ValueError("ODM checkpoint domain names/order differ")
-        if state.get("config") != expected["config"]:
+        saved_cfg = dict(state.get("config") or {})
+        saved_cfg.setdefault("reward_update_mode", self.reward_update_mode)
+        if saved_cfg != expected["config"]:
             raise ValueError("ODM checkpoint configuration differs")
 
         def vector(name, probability=False):
@@ -318,6 +433,19 @@ class ODMMixer(Mixer):
             raise ValueError("ODM checkpoint initial proportions differ")
         weights = vector("domain_weights", probability=True)
         rewards = vector("estimated_rewards")
+        seen = (
+            np.asarray(state["domain_seen"], dtype=np.int64).copy()
+            if "domain_seen" in state
+            else np.zeros(self.k, dtype=np.int64)
+        )
+        pending_sum = (
+            vector("pending_loss_sum") if "pending_loss_sum" in state else np.zeros(self.k, dtype=np.float64)
+        )
+        pending_cnt = (
+            vector("pending_count") if "pending_count" in state else np.zeros(self.k, dtype=np.float64)
+        )
+        if seen.shape != (self.k,) or (seen < 0).any():
+            raise ValueError("Invalid ODM checkpoint domain_seen")
         exploration = float(state["exploration_rate"])
         if not np.isfinite(exploration) or exploration < 0:
             raise ValueError("Invalid ODM checkpoint exploration_rate")
@@ -336,5 +464,9 @@ class ODMMixer(Mixer):
         self.initial_proportions = initial
         self.domain_weights = weights
         self.estimated_rewards = rewards
+        self._domain_seen = seen
+        self._step_counter = int(state.get("step_counter", 0))
+        self._pending_loss_sum = pending_sum
+        self._pending_count = pending_cnt
         self.exploration_rate = exploration
         self.prev_batch_info = pending

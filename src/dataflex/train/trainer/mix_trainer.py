@@ -25,6 +25,7 @@ import functools
 from typing import Any, List, Optional
 
 import torch
+import torch.distributed as dist
 from llamafactory.train.sft.trainer import CustomSeq2SeqTrainer
 from torch.utils.data import DataLoader, RandomSampler
 from transformers.trainer_pt_utils import LengthGroupedSampler
@@ -35,9 +36,11 @@ from typing_extensions import override
 # Registers the built-in mixers into REGISTRY as a side effect.
 import dataflex.train.mixer  # noqa: F401
 from dataflex.core.registry import REGISTRY
+from dataflex.train.data.loader import SAMPLE_METADATA_KEYS, MetadataCollator, split_batch
 from dataflex.train.hooks import WHOLE_DATASET, DataflexTrainerMixin, group_by_length_requested
 from dataflex.utils.load_component import load_component
 from dataflex.utils.logging import logger
+from dataflex.utils.loss_utils import per_sample_loss_from_logits
 
 
 if is_datasets_available():
@@ -49,12 +52,16 @@ class MixTrainer(DataflexTrainerMixin, CustomSeq2SeqTrainer):
         self.mixture_manager = kwargs.pop("mixture_manager", None)
         self.mixer = None
         self._last_batch = None
+        self._last_per_sample_loss = None
 
         # The pt stage passes `model_args`, the sft stage passes `gen_kwargs`.
         if gen_kwargs is None and model_args is not None:
             super().__init__(finetuning_args=finetuning_args, processor=processor, model_args=model_args, **kwargs)
         else:
             super().__init__(finetuning_args=finetuning_args, processor=processor, gen_kwargs=gen_kwargs, **kwargs)
+
+        if self.mixture_manager is not None and not isinstance(self.data_collator, MetadataCollator):
+            self.data_collator = MetadataCollator(self.data_collator)
 
         if not self.finetuning_args.static_mix and self.mixture_manager is not None:
             name = finetuning_args.component_name
@@ -180,6 +187,10 @@ class MixTrainer(DataflexTrainerMixin, CustomSeq2SeqTrainer):
             data_collator=self.data_collator,
             dataset=self.train_dataset,
         )
+        if dist.is_available() and dist.is_initialized():
+            payload = [probs.tolist() if hasattr(probs, "tolist") else list(probs)]
+            dist.broadcast_object_list(payload, src=0)
+            probs = payload[0]
 
         self.mixture_manager.set_proportions(probs)
         self.train_dataset = self.mixture_manager.rebuild(
@@ -198,51 +209,71 @@ class MixTrainer(DataflexTrainerMixin, CustomSeq2SeqTrainer):
 
     @override
     def training_step(self, model, inputs, num_items_in_batch=None):
+        self._last_per_sample_loss = None
         loss = super().training_step(model, inputs, num_items_in_batch=num_items_in_batch)
 
         # Remember the batch for the next planning boundary.
         self._last_batch = inputs
+        per_sample_loss = self._last_per_sample_loss
+        self._last_per_sample_loss = None
 
-        # ODM attributes its bandit reward per batch, which needs the loss and the
-        # batch's domain together -- a pairing only `training_step` sees.
-        if (
-            not self.finetuning_args.static_mix
-            and self.mixer is not None
-            and hasattr(self.mixer, 'update_batch_info')
-        ):
+        if not self.finetuning_args.static_mix and self.mixer is not None:
             domain_id = inputs.get('domain_id') if hasattr(inputs, 'get') else None
-            if torch.is_tensor(domain_id):
-                domain_id = int(domain_id.view(-1)[0].item()) if domain_id.numel() else None
-            if domain_id is not None:
-                self.mixer.update_batch_info(float(loss.detach().float().cpu()), domain_id)
+            sync_step = bool(getattr(self.accelerator, "sync_gradients", True))
+            if callable(getattr(self.mixer, 'update_domain_losses', None)) and per_sample_loss is not None and domain_id is not None:
+                self.mixer.update_domain_losses(per_sample_loss, domain_id, sync_step=sync_step)
+            elif hasattr(self.mixer, 'update_batch_info') and domain_id is not None:
+                if torch.is_tensor(domain_id):
+                    domain_id = int(domain_id.view(-1)[0].item()) if domain_id.numel() else None
+                if domain_id is not None:
+                    self.mixer.update_batch_info(float(loss.detach().float().cpu()), domain_id)
 
         return loss
 
     @override
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
-        """DoReMi weights the loss by the sample's domain; other mixers do not."""
+        """DoReMi weights the loss by the sample's domain; ODM records detached per-sample losses."""
+        model_inputs, metadata = split_batch(inputs)
         is_doremi = (
             self.mixer is not None
             and hasattr(self.mixer, 'get_current_doremi_weights')
             and not self.finetuning_args.static_mix
         )
         if not is_doremi:
-            return super().compute_loss(
-                model, inputs, return_outputs=return_outputs, num_items_in_batch=num_items_in_batch
+            needs_odm_per_sample = (
+                model.training
+                and not self.finetuning_args.static_mix
+                and self.mixer is not None
+                and callable(getattr(self.mixer, "update_domain_losses", None))
             )
+            if not needs_odm_per_sample:
+                return super().compute_loss(
+                    model, model_inputs, return_outputs=return_outputs, num_items_in_batch=num_items_in_batch
+                )
+            labels = model_inputs.get("labels")
+            loss, outputs = super().compute_loss(
+                model, model_inputs, return_outputs=True, num_items_in_batch=num_items_in_batch
+            )
+            logits = getattr(outputs, "logits", None)
+            if logits is not None and labels is not None:
+                with torch.no_grad():
+                    self._last_per_sample_loss = per_sample_loss_from_logits(logits.detach(), labels)
+            return (loss, outputs) if return_outputs else loss
 
-        domain_ids = inputs.get('domain_id')
+        domain_ids = metadata.get('domain_id')
         if domain_ids is None:
             logger.warning("[DoremiMixer] No domain_id in batch, using standard loss computation")
             return super().compute_loss(
-                model, inputs, return_outputs=return_outputs, num_items_in_batch=num_items_in_batch
+                model, model_inputs, return_outputs=return_outputs, num_items_in_batch=num_items_in_batch
             )
 
         domain_weights = self.mixer.get_current_doremi_weights()
 
-        labels = inputs.pop("labels") if (self.label_smoother is not None and "labels" in inputs) else None
-        outputs = model(**inputs)
+        labels = model_inputs.pop("labels") if (self.label_smoother is not None and "labels" in model_inputs) else None
+        outputs = model(**model_inputs)
 
+        if labels is None:
+            labels = model_inputs.get("labels")
         if labels is None:
             loss = outputs["loss"] if isinstance(outputs, dict) and "loss" in outputs else outputs[0]
             return (loss, outputs) if return_outputs else loss
@@ -300,6 +331,20 @@ class MixTrainer(DataflexTrainerMixin, CustomSeq2SeqTrainer):
     # ------------------------------------------------------------------
     # Data loading
     # ------------------------------------------------------------------
+
+    def _set_signature_columns_if_needed(self):
+        super()._set_signature_columns_if_needed()
+        if not isinstance(self.data_collator, MetadataCollator):
+            return
+        self._signature_columns = list(dict.fromkeys([
+            *self._signature_columns, *SAMPLE_METADATA_KEYS, "images", "videos", "audios",
+        ]))
+
+    def _get_collator_with_removed_columns(self, data_collator, description=None):
+        if not isinstance(data_collator, MetadataCollator):
+            return super()._get_collator_with_removed_columns(data_collator, description=description)
+        collator = super()._get_collator_with_removed_columns(data_collator.collator, description=description)
+        return MetadataCollator(collator)
 
     @override
     def _get_train_sampler(self, train_dataset=None) -> Optional[torch.utils.data.Sampler]:
