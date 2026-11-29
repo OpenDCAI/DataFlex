@@ -22,6 +22,7 @@ Inheriting means new upstream fields arrive on their own.
 
 import importlib
 from dataclasses import dataclass, field
+from typing import Optional
 
 from llamafactory.hparams.finetuning_args import FinetuningArguments
 
@@ -39,8 +40,9 @@ class DynamicFinetuningArguments(FinetuningArguments):
         default="static",
         metadata={
             "help": (
-                "Specifies the type of training to use when `enable_dynamic_train` is True. "
-                "Choices: ['static', 'dynamic_select', 'dynamic_mix', 'dynamic_weighting']. "
+                "Specifies the type of training to use. "
+                "Choices: ['static', 'dynamic_select', 'dynamic_mix', 'dynamic_weight', "
+                "'dynamic_reorder', 'dynamic_lego']. "
                 "If static, uses default LlamaFactory trainer."
             )
         }
@@ -52,6 +54,17 @@ class DynamicFinetuningArguments(FinetuningArguments):
     component_name: str = field(
         default="Loss",
         metadata={"help": "The component name defined in the components configuration file."},
+    )
+    lego_enabled_stages: Optional[str] = field(
+        default=None,
+        metadata={
+            "help": (
+                "Optional comma/plus-separated list of LEGO stage families to enable "
+                "(e.g. 'selector,mixer,reorder,weighter' or 'selector+weighter'), overriding "
+                "`enabled` flags in the pipeline preset so all 15 C(4,k) combinations can run "
+                "from a single shared configuration."
+            )
+        },
     )
     warmup_step: int = field(
         default=0,

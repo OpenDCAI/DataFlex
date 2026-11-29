@@ -114,6 +114,7 @@ def pipeline_state(pipeline):
         )
     plan = pipeline._plan
     board = pipeline.scoreboard
+    stream = getattr(pipeline, "index_stream", None)
     return portable(
         {
             "version": 2,
@@ -122,6 +123,7 @@ def pipeline_state(pipeline):
             "stage_out": pipeline._stage_out,
             "plan": None if plan is None else {"indices": plan.indices, "weights": plan.weights, "meta": plan.meta},
             "scoreboard": None if board is None else board.state_dict(),
+            "index_stream": None if stream is None else stream.state_dict(),
         }
     )
 
@@ -177,6 +179,9 @@ def restore_pipeline(pipeline, state, dataset_size):
     saved = state["scoreboard"]
     if saved is not None and pipeline.scoreboard is not None:
         pipeline.scoreboard.load_state_dict(saved)
+    saved_stream = state.get("index_stream")
+    if saved_stream is not None and getattr(pipeline, "index_stream", None) is not None:
+        pipeline.index_stream.load_state_dict(saved_stream)
 
 
 def save_atomic(path, state):

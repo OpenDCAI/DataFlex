@@ -12,9 +12,11 @@ from dataflex.train.hooks import group_by_length_requested
 from dataflex.train.lego import PlanContext, SchedulePipeline, ScoreBoard
 from dataflex.train.lego.checkpoint import dataset_identity, pipeline_state, restore_pipeline, save_atomic
 from dataflex.train.lego.domain_view import DomainView
+from dataflex.train.lego.pipeline import resolve_lego_stages
 from dataflex.train.weighter.base_weighter import scoring_mode
 from dataflex.utils.load_component import load_component
 from dataflex.utils.logging import logger
+from dataflex.utils.loss_utils import per_sample_loss_from_logits
 from dataflex.utils.multimodal_selection import fingerprint
 
 from .select_trainer import SelectTrainer
@@ -57,7 +59,11 @@ class _PipelineAsSelector:
 
     def warmup(self, num_samples: int, replacement: bool = False) -> List[int]:
         ctx = self.trainer.plan_context(num_samples=num_samples, step_id=0)
-        return self.trainer.pipeline.warmup_plan(ctx)
+        indices = self.trainer.pipeline.warmup_plan(ctx)
+        from dataflex.train.lego.plan import DataPlan
+
+        self.trainer._active_plan = DataPlan.over(indices, stage="warmup")
+        return indices
 
     def select(self, model, step_id: int, num_samples: int, **kwargs) -> List[int]:
         ctx = self.trainer.plan_context(
@@ -100,6 +106,7 @@ class LegoTrainer(SelectTrainer):
         self.domain_names = list(domain_names) if domain_names else None
         self._active_plan = None
         self._last_signals = {}
+        self._last_per_sample_loss = None
         self.data_collator = MetadataCollator(self.data_collator)
 
         name = finetuning_args.component_name
@@ -111,21 +118,33 @@ class LegoTrainer(SelectTrainer):
                 f"pipeline '{name}' has no `stages`. A pipeline is a list of "
                 f"{{family, component}} entries under `params.stages`."
             )
+        enabled_override = getattr(finetuning_args, "lego_enabled_stages", None)
+        if enabled_override is not None:
+            stages_cfg = resolve_lego_stages(stages_cfg, enabled_override)
+            cfg = {**cfg, "stages": stages_cfg}
+            logger.info(
+                f"[LegoTrainer] lego_enabled_stages='{enabled_override}' -> "
+                f"active={[e['family'] + ':' + e['component'] for e in stages_cfg if e.get('enabled', True)]}"
+            )
         self._lego_config = {"pipeline": cfg, "components": [
             load_component(f"{entry['family']}s", finetuning_args.components_cfg_file, entry["component"], {})
             for entry in stages_cfg if entry.get("enabled", True)
         ]}
         self._lego_signature = None
 
+        default_seed = self.args.data_seed if self.args.data_seed is not None else self.args.seed
+        resolved_seed = int(cfg.get("seed", default_seed))
+        dataset_size = len(self.train_dataset) if self.train_dataset is not None else 0
+
         self.scoreboard = ScoreBoard(
             dataset=self.train_dataset,
             accelerator=self.accelerator,
             data_collator=self.data_collator,
-            dataset_size=len(self.train_dataset) if self.train_dataset is not None else 0,
+            dataset_size=dataset_size,
             batch_size=int(cfg.get("score_batch_size", 8)),
             num_workers=int(cfg.get("score_num_workers", 2)),
             cache_dir=cfg.get("cache_dir"),
-            seed=int(cfg.get("seed", 42)),
+            seed=resolved_seed,
             score_sharing=cfg["score_sharing"],
         )
 
@@ -136,7 +155,7 @@ class LegoTrainer(SelectTrainer):
             names=self.domain_names or ["all"],
             domain_ids=self.domain_ids
             if self.domain_ids is not None
-            else np.zeros(len(self.train_dataset) if self.train_dataset is not None else 0, dtype=np.int64),
+            else np.zeros(dataset_size, dtype=np.int64),
             dataset=getattr(self.train_dataset, "dataset", self.train_dataset),
             initial_proportions=getattr(self.args, "init_mixture_proportions", None)
             or getattr(finetuning_args, "init_mixture_proportions", None),
@@ -159,6 +178,8 @@ class LegoTrainer(SelectTrainer):
             scoreboard=self.scoreboard,
             save_plans=bool(cfg.get("save_plans", False)),
             cache_dir=cfg.get("cache_dir") or str(Path(self.args.output_dir) / "lego_cache"),
+            dataset_size=dataset_size,
+            seed=resolved_seed,
         )
         self._trained_index_observers = [
             stage.component.observe_trained for stage in self.pipeline.index_stages
@@ -293,6 +314,7 @@ class LegoTrainer(SelectTrainer):
         # Must stay in the graph, so this is the differentiable counterpart of
         # `per_sample_loss_from_outputs` (which detaches for scoring).
         per_sample = self._per_sample_loss_grad(outputs, labels)
+        self._last_per_sample_loss = per_sample.detach()
 
         ctx = self.plan_context(
             num_samples=0,
@@ -310,9 +332,22 @@ class LegoTrainer(SelectTrainer):
 
     def _forward_without_metadata(self, model, inputs, return_outputs=False, num_items_in_batch=None):
         model_inputs, _ = split_batch(inputs)
-        return super().compute_loss(
-            model, model_inputs, return_outputs=return_outputs, num_items_in_batch=num_items_in_batch
+        needs_odm_per_sample = model.training and any(
+            callable(getattr(s.component, "update_domain_losses", None)) for s in self.pipeline.mixer_stages()
         )
+        if not needs_odm_per_sample:
+            return super().compute_loss(
+                model, model_inputs, return_outputs=return_outputs, num_items_in_batch=num_items_in_batch
+            )
+        labels = model_inputs.get("labels")
+        loss, outputs = super().compute_loss(
+            model, model_inputs, return_outputs=True, num_items_in_batch=num_items_in_batch
+        )
+        logits = getattr(outputs, "logits", None)
+        if logits is not None and labels is not None:
+            with torch.no_grad():
+                self._last_per_sample_loss = per_sample_loss_from_logits(logits.detach(), labels)
+        return (loss, outputs) if return_outputs else loss
 
     @staticmethod
     def _per_sample_loss_grad(outputs, labels) -> torch.Tensor:
@@ -344,6 +379,7 @@ class LegoTrainer(SelectTrainer):
         weighted = self.pipeline.has_loss_stages(self.state.global_step)
         accepts_loss_kwargs = self.model_accepts_loss_kwargs
         compute_loss_func = self.compute_loss_func
+        self._last_per_sample_loss = None
         try:
             if weighted:
                 self.model_accepts_loss_kwargs = False
@@ -357,15 +393,24 @@ class LegoTrainer(SelectTrainer):
             observer(inputs["idx"])
         self._update_reweighting_mixers(model, inputs)
 
-        # ODM attributes its bandit reward per batch. MixTrainer does this inside
-        # its own loop; here it belongs in the step, which is the only place that
-        # sees both the loss and the batch's domain.
+        # ODM attributes its bandit reward per sample's true domain_id across
+        # all micro-batches of each optimizer step (zero extra forwards).
+        sync_step = bool(getattr(self.accelerator, "sync_gradients", True))
+        per_sample_loss = self._last_per_sample_loss
+        self._last_per_sample_loss = None
         for stage in self.pipeline.mixer_stages():
-            fn = getattr(stage.component, "update_batch_info", None)
-            if not callable(fn):
-                continue
             domain_id = inputs.get("domain_id")
             if domain_id is None:
+                continue
+            update_domains = getattr(stage.component, "update_domain_losses", None)
+            if callable(update_domains) and per_sample_loss is not None:
+                try:
+                    update_domains(per_sample_loss, domain_id, sync_step=sync_step)
+                except Exception as exc:
+                    logger.warning(f"[Dataflex][Lego] {stage.name}.update_domain_losses failed: {exc}")
+                continue
+            fn = getattr(stage.component, "update_batch_info", None)
+            if not callable(fn):
                 continue
             if torch.is_tensor(domain_id):
                 domain_id = domain_id.view(-1)

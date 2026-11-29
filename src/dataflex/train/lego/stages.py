@@ -216,8 +216,11 @@ class SelectStage(IndexStage):
             self.component.diagnose(ctx.model, ctx.step_id, num)
             if self.mode == "filter":
                 return plan
-            rng = np.random.default_rng(ctx.step_id + 4242)
-            indices = rng.choice(plan.indices, size=num, replace=False)
+            if ctx.index_stream is not None and not plan.meta.get("stages") and len(plan) == ctx.dataset_size:
+                indices = _broadcast_indices(ctx.index_stream.take(num), ctx.accelerator)
+            else:
+                rng = np.random.default_rng(ctx.step_id + 4242)
+                indices = _broadcast_indices(rng.choice(plan.indices, size=num, replace=False), ctx.accelerator)
             return plan.replace_indices(indices, stage="presel:diagnostic_uniform")
 
         kwargs = ctx.as_component_kwargs()
@@ -316,6 +319,7 @@ class MixStage(IndexStage):
     def __init__(self, component, name, allow_replacement: bool = False, **kw):
         super().__init__(component, name, **kw)
         self.allow_replacement = bool(allow_replacement)
+        self.constrained_by_draw: bool = False
         self._last_probs: Optional[np.ndarray] = None
         #: Separate clock for `update_from_batch`, so driving the loss-space
         #: update from the training step does not consume the index-space
@@ -445,6 +449,12 @@ class MixStage(IndexStage):
     def _quota_draw(self, pool: List[int], probs: np.ndarray, ctx: PlanContext) -> List[int]:
         budget = self._target_size(pool, probs, ctx)
         rng = np.random.default_rng(ctx.step_id + 12345)
+        # When upstream SelectStage(mode='draw') already narrowed `pool` to the
+        # 3% interval budget, non-replacement backfilling would collapse back to
+        # the original set and erase ODM's proportions. Stratified resampling
+        # within each domain realizes `probs` while keeping every selected item
+        # in an under-quota domain at least once before repeating.
+        resample_pool = self.allow_replacement or self.constrained_by_draw or (0 < len(pool) <= budget)
 
         # Largest-remainder allocation, so the quotas sum to exactly `budget`
         # rather than drifting by a few samples through repeated flooring.
@@ -467,8 +477,12 @@ class MixStage(IndexStage):
                 continue
             if want <= len(group):
                 take = rng.choice(len(group), size=want, replace=False)
-            elif self.allow_replacement:
-                take = rng.choice(len(group), size=want, replace=True)
+            elif resample_pool:
+                full_reps, rem = divmod(want, len(group))
+                parts = [np.arange(len(group), dtype=np.int64)] * full_reps
+                if rem > 0:
+                    parts.append(rng.choice(len(group), size=rem, replace=False))
+                take = np.concatenate(parts)
             else:
                 # Honour one-pass semantics: take what exists and make the
                 # difference up from other domains rather than repeating samples.
@@ -481,12 +495,23 @@ class MixStage(IndexStage):
         if shortfall > 0:
             pool_arr = np.asarray(pool, dtype=np.int64)
             remaining = pool_arr[~np.isin(pool_arr, picked)]
-            if len(remaining):
+            if len(remaining) >= shortfall:
+                extra = rng.choice(len(remaining), size=shortfall, replace=False)
+                picked = np.concatenate([picked, remaining[extra]])
+            elif len(pool_arr) > 0 and resample_pool:
+                parts = []
+                if len(remaining):
+                    parts.append(remaining)
+                    shortfall -= len(remaining)
+                extra = rng.choice(len(pool_arr), size=shortfall, replace=True)
+                parts.append(pool_arr[extra])
+                picked = np.concatenate([picked, *parts])
+            elif len(remaining):
                 extra = rng.choice(len(remaining), size=min(shortfall, len(remaining)), replace=False)
                 picked = np.concatenate([picked, remaining[extra]])
             logger.info(
                 f"[Dataflex][Lego] mix({self.name}): {shortfall} samples could not be met from their "
-                f"domain quota (domain exhausted); backfilled from the rest of the pool"
+                f"domain quota (domain empty/exhausted); backfilled from the pool"
             )
         return _broadcast_indices(picked, ctx.accelerator)
 
@@ -574,40 +599,71 @@ class ReorderStage(IndexStage):
 
     def _share_scores(self, ctx: PlanContext) -> None:
         """Swap the reorder's ScoreProvider for one backed by the shared board."""
-        if getattr(self.component, "score_source", None) == "selector_score":
-            selector = self.selection_stage
-            selection_step = selector._last_run_step
-            if selection_step is None or selection_step > ctx.step_id:
-                raise ValueError("Reorder requires an active upstream selection")
-            board, consumer = ctx.scoreboard, selector.score_consumer
-            snapshot, _ = board.selection_scores_for(consumer, [], selection_step)
-            fallback = snapshot.get("reason") in {"random", "delta_baseline"}
-            if fallback and self.component.score_params.get("fallback") != "model_loss":
-                raise ValueError(f"Selector has no ranking signal ({snapshot['reason']}); configure fallback: model_loss")
+        source = getattr(self.component, "score_source", None)
+        if source == "selector_score":
+            selector = getattr(self, "selection_stage", None)
+            selection_step = getattr(selector, "_last_run_step", None) if selector is not None else None
+            if selector is not None and selection_step is not None and selection_step <= ctx.step_id:
+                board, consumer = ctx.scoreboard, selector.score_consumer
+                snapshot, _ = board.selection_scores_for(consumer, [], selection_step)
+                fallback = snapshot.get("reason") in {"random", "delta_baseline"}
+                if fallback and self.component.score_params.get("fallback") != "model_loss":
+                    raise ValueError(
+                        f"Selector has no ranking signal ({snapshot['reason']}); configure fallback: model_loss"
+                    )
+                logger.info(
+                    f"[Dataflex][Lego] reorder uses selector={consumer}, score_step={selection_step}, "
+                    f"metric={snapshot['metric'] or 'loss'}, "
+                    f"ascending={snapshot['ascending'] if not fallback else True}, "
+                    f"fallback={snapshot.get('reason')}; selector scores are reused in both sharing modes"
+                )
+                own_consumer = getattr(self, "score_consumer", f"{self.family}:{self.name}")
+
+                class _SelectorProvider:
+                    is_dynamic = False
+                    ascending = True if fallback else snapshot["ascending"]
+
+                    def scores_for(self, positions, model=None, step_id=0):
+                        try:
+                            _, scores = board.selection_scores_for(consumer, positions, selection_step)
+                        except ValueError:
+                            scores = None
+                        if scores is None:
+                            # Random, uncovered backfill, or baseline fallback: score only `positions`.
+                            return board.loss_scores(model, positions, step_id, consumer=own_consumer).tolist()
+                        return scores.tolist()
+
+                    def describe(self):
+                        return f"selector_score({consumer}, step={selection_step})"
+
+                self.component._provider = _SelectorProvider()
+                return
+
+            # No score-publishing upstream selector (e.g. dynamic_presel or no selector):
+            # fall back to exact ScoreBoard(loss_full) on the active 3% interval slice.
+            if self.component.score_params.get("fallback", "model_loss") != "model_loss":
+                raise ValueError("Reorder requires an active score-publishing selector or fallback: model_loss")
+            fn = self.board_score_fn(ctx)
+            if fn is None:
+                raise ValueError("selector_score fallback requires ScoreBoard")
             logger.info(
-                f"[Dataflex][Lego] reorder uses selector={consumer}, score_step={selection_step}, "
-                f"metric={snapshot['metric'] or 'loss'}, ascending={snapshot['ascending'] if not fallback else True}, "
-                f"fallback={snapshot.get('reason')}; selector scores are reused in both sharing modes"
+                f"[Dataflex][Lego] reorder({self.name}): no published selector scores at step {ctx.step_id}; "
+                f"falling back to ScoreBoard(loss_full) on interval pool"
             )
 
-            class _SelectorProvider:
-                is_dynamic = False
-                ascending = True if fallback else snapshot["ascending"]
-
-                def scores_for(self, positions, model=None, step_id=0):
-                    _, scores = board.selection_scores_for(consumer, positions, selection_step)
-                    if scores is None:
-                        # Random has no model score. Delta's baseline already
-                        # contains raw loss, so it needs no additional forward.
-                        return board.loss_scores(model, positions, step_id, consumer=consumer).tolist()
-                    return scores.tolist()
+            class _FallbackBoardProvider:
+                is_dynamic = True
 
                 def describe(self):
-                    return f"selector_score({consumer}, step={selection_step})"
+                    return "scoreboard(loss_full:fallback)"
 
-            self.component._provider = _SelectorProvider()
+                def scores_for(self, positions, model=None, step_id: int = 0):
+                    return fn(positions, model=model, step_id=step_id)
+
+            self.component._provider = _FallbackBoardProvider()
             return
-        if getattr(self.component, "score_source", None) != "model_loss":
+
+        if source != "model_loss":
             return
         if getattr(self.component, "_provider", "missing") == "missing":
             return
@@ -653,8 +709,8 @@ class WeightStage(LossStage):
         super().__init__(component, name, **kwargs)
         if self.every != 1:
             raise ValueError("Weight stages apply every batch; configure refresh_interval on the weighter")
-        if name == "multimodal_loss":
-            # Align full-pool loss refreshes with selection from the stage's first active step.
+        if hasattr(component, "refresh_origin_step"):
+            # Align weight refreshes with selection/planning from the stage's first active step.
             component.refresh_origin_step = self.warmup_step
 
     def weights(self, losses: torch.Tensor, ctx: PlanContext, model=None, inputs=None) -> Optional[torch.Tensor]:
