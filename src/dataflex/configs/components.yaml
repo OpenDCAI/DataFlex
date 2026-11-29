@@ -187,9 +187,11 @@ selectors:
       score_batch_size: 8
 
   dynamic_presel:
+    name: dynamic_presel
     params:
       artifacts: data/dynamic_presel  # Directory produced by prepare_dynamic_presel.
       allow_cross_round_overlap: false
+      diagnostic_step: null           # null = start active selection right at warmup_step (5 updates).
       cutoff_len: 2048
       seed: 42
 
@@ -261,15 +263,17 @@ mixers:
       # Lower alpha = more responsive to recent rewards, faster adaptation but more volatile
       alpha: 0.9
       
-      # Warmup steps: number of steps to use initial proportions before starting ODM
-      # Typically 1% of total training steps
-      warmup_steps: 2000
-      # warmup_steps: 10 # debug
+      # Warmup steps: null automatically inherits the trainer/stage warmup_step (e.g. 22),
+      # so step == warmup_step immediately performs the 1st active ODM update.
+      warmup_steps: null
       # reward_scale: Amplify loss signal for better domain differentiation
       reward_scale: 15.0
       
       # min_exploration_rate: Minimum exploration rate (annealing floor)
       min_exploration_rate: 0.03
+      # reward_update_mode: per_step_domain (every step updates all observed domains from
+      # detached per-sample losses) | legacy_last_batch (single scalar batch at mix())
+      reward_update_mode: per_step_domain
       # Initial proportions for warmup period and ODM initialization
       # If not specified, uses uniform distribution
       initial_proportions: [0.5, 0.5] # debug
@@ -327,32 +331,40 @@ weighters:
   multimodal_deltaloss:
     name: multimodal_deltaloss
     params:
-      refresh_interval: 244         # full-pool scoring interval
+      refresh_interval: 142         # aligned with update_step = (732 - 22) / 5 = 142
       delta: 1.0                    # weight strength, controls max/min ratio (delta=1 ~ 2.7x)
       score_batch_size: 8
       loss_reduction: token         # sample or token
+      norm_scope: interval          # interval (upcoming 3% slice) | pool (100%) | batch | none
       cache_dir: ../dataflex_saves/multimodal_deltaloss_output
 
   # Multimodal Loss: s = L(R|Q,I), single forward per refresh
   multimodal_loss:
     name: multimodal_loss
     params:
-      refresh_interval: 244
+      refresh_interval: 142
       delta: 1.0
       score_batch_size: 8
       loss_reduction: token
+      norm_scope: interval          # interval (upcoming 3% slice) | pool (100%) | batch | none
       cache_dir: ../dataflex_saves/multimodal_loss_output
 
   # Multimodal ADAPT: cosine similarity between training samples and anchor set (eval_dataset)
+  #   - unified   : refresh anchors & normalize over upcoming 3% interval every 142 steps
+  #   - reproduce : paper/prior online setting (refresh_interval=50, per-batch normalization or raw sigmoid)
+  #   - custom    : honor explicit norm_scope & refresh_interval
   multimodal_adapt:
     name: multimodal_adapt
     params:
+      mode: unified                 # choices: [unified, reproduce, custom]
       tau: 1.0                      # sigmoid temperature, smaller = sharper
-      refresh_interval: 50          # anchor refresh interval
       anchor_batch_size: 8
+      score_batch_size: 8
       clip: null                    # weight upper bound, null = no limit
       pool: all                     # all / text / answer
-      weight_norm: mean1            # mean1 or none
+      weight_norm: mean1            # mean1 or none (raw paper sigmoid)
+      # refresh_interval: 142       # optional override (auto: 142 in unified, 50 in reproduce)
+      # norm_scope: interval        # used when mode=custom: interval | pool | batch | none
 
 reorders:
   # Data reorders change sample order only; the number of samples is untouched.
@@ -530,11 +542,13 @@ reorders:
       kind: dynamic
       apply_at: index
       pattern: folding
+      polarity: higher_later
+      ascending: true
       pattern_params:
         layers: 2
       score_source: selector_score
       score_params:
-        fallback: model_loss  # Random / first DeltaLoss call: raw loss ascending.
+        fallback: model_loss  # Used for dynamic_presel, no-selector runs, random, or first DeltaLoss step.
       reorder_every: 1
       consume_once: true
       seed: 42
@@ -670,29 +684,32 @@ pipelines:
           component: lego_dynamic_saw
           every: 20
 
-  # Online image-text composition. Select this preset in a dynamic_lego run
-  # with a VLM and processed image-text data; the existing standalone component
-  # formulas and refresh schedules are reused. selector_score always reuses
-  # the selector output, including in independent raw-loss scoring mode.
+  # Online image-text composition (Selection + Mixture + Reorder + Reweight).
+  # Toggle any of the 15 C(4,k) combinations via CLI `lego_enabled_stages=selector,mixer,...`.
   multimodal_lego:
     name: multimodal_lego
     params:
       score_sharing: shared
       score_batch_size: 8
       score_num_workers: 2
+      seed: 42
       stages:
         - family: selector
-          component: loss          # alternatives: delta_loss, random
-          mode: filter
-          keep_ratio: 0.5
-          every: 244
+          component: dynamic_presel   # alternatives: delta_loss, loss, adapt_inf
+          mode: draw                  # draw 3% per 142-step interval (cumulative 15% over 732 steps)
+          warmup_step: 22
+          every: 142
         - family: mixer
-          component: static        # configure proportions for your domains; or random/odm
+          component: odm              # alternatives: static, random
+          warmup_step: 22
+          every: 142
         - family: reorder
           component: lego_selector_folding
-          every: 244
+          warmup_step: 22
+          every: 142
         - family: weighter
-          component: multimodal_deltaloss  # or multimodal_loss / multimodal_adapt
+          component: multimodal_adapt # alternatives: multimodal_loss, multimodal_deltaloss
+          warmup_step: 22
 
   # Domain-level proportions + sample-level reweighting: two different levels of weighting stacked together.
   # If the mixer is doremi, it will also register as a contributor to the loss space, so here it is "domain weight x sample weight" multiplication, not mutually exclusive.

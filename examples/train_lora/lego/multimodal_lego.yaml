@@ -1,0 +1,67 @@
+# Multimodal LEGO composition on LLaVA-620K (8 GPUs x 2 batch x 8 grad_accum = 128 global batch).
+# Total 15% budget = 732 steps: 22 warmup steps (3%) + 5 x 142 update intervals (3% pool per interval).
+#
+# Run all 4 stages (C44):
+#   FORCE_TORCHRUN=1 DISABLE_VERSION_CHECK=1 dataflex-cli train examples/train_lora/lego/multimodal_lego.yaml
+# Run any subset of the 15 C(4,k) combinations from this single file via CLI override:
+#   ... dataflex-cli train examples/train_lora/lego/multimodal_lego.yaml lego_enabled_stages=selector,mixer
+#   ... dataflex-cli train examples/train_lora/lego/multimodal_lego.yaml lego_enabled_stages=selector,reorder,weighter
+model_name_or_path: models/llava-v1.5-7b-stage1-hf-tokenizer-fixed
+dataset_dir: data
+dataset: coco,gqa,ocr_vqa,textvqa,vg
+eval_dataset: llava_anchor_demo  # Required as anchor set when `weighter` (multimodal_adapt) is enabled.
+output_dir: ../dataflex_saves/multimodal_lego
+gradient_accumulation_steps: 8
+components_cfg_file: examples/train_lora/lego/components.yaml
+stage: sft
+do_train: true
+finetuning_type: lora
+lora_target: q_proj,v_proj
+lora_rank: 128
+lora_alpha: 256
+lora_dropout: 0.0
+freeze_vision_tower: true
+freeze_multi_modal_projector: false
+additional_target: multi_modal_projector
+template: llava
+cutoff_len: 2048
+packing: false
+streaming: false
+val_size: 0
+mix_strategy: concat
+preprocessing_num_workers: 8
+dataloader_num_workers: 4
+overwrite_cache: false
+use_fast_tokenizer: false
+per_device_train_batch_size: 2
+learning_rate: 0.0002
+lr_scheduler_type: cosine
+warmup_ratio: 0.03
+weight_decay: 0.0
+num_train_epochs: 1
+bf16: true
+flash_attn: fa2
+gradient_checkpointing: true
+use_reentrant_gc: false
+seed: 42
+data_seed: 42
+disable_shuffling: false
+full_determinism: false
+report_to: none
+logging_steps: 1
+save_strategy: steps
+save_steps: 164
+save_total_limit: 3
+save_only_model: false
+overwrite_output_dir: false
+disable_tqdm: true
+train_type: dynamic_lego
+component_name: multimodal_lego
+lego_enabled_stages: selector,mixer,reorder,weighter
+warmup_step: 22
+update_step: 142
+update_times: 5
+train_step: 732
+max_steps: 732
+eval_strategy: "no"
+ddp_find_unused_parameters: false

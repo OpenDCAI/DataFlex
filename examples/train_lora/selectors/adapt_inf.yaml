@@ -36,9 +36,9 @@ train_type: dynamic_select
 disable_tqdm: true
 components_cfg_file: src/dataflex/configs/components.yaml
 component_name: adapt_inf
-warmup_step: 100
-update_step: 382
-update_times: 10
+warmup_step: 22
+update_step: 142
+update_times: 5
 train_step: 732
 overwrite_output_dir: false
 full_determinism: true

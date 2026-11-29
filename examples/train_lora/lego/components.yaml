@@ -1,17 +1,30 @@
-# Multimodal LEGO components. Set domain proportions and schedules for your run.
+# Multimodal LEGO components (LLaVA-620K, 15% budget = 732 steps @ global batch 128).
 # Use train_type: dynamic_lego and component_name: multimodal_lego.
-# Set warmup_step: 22, update_step: 142, update_times: 5 and max_steps: 732 in the training config.
+# Schedule: warmup_step: 22 (3%), update_step: 142, update_times: 5, max_steps: 732.
+# Run any of the 15 C(4,k) combinations by overriding `lego_enabled_stages` on the CLI,
+# e.g. `lego_enabled_stages=selector,mixer,reorder,weighter` or `lego_enabled_stages=selector,weighter`.
 selectors:
+  dynamic_presel:
+    name: dynamic_presel
+    params:
+      artifacts: data/dynamic_presel  # Directory produced by prepare_dynamic_presel.
+      allow_cross_round_overlap: false
+      diagnostic_step: null           # null = start active selection right at step=22 (5 updates total).
+      cutoff_len: 2048
+      seed: 42
+  delta_loss:
+    name: delta_loss
+    params:
+      window_size: 0.2
+      score_batch_size: 8
   loss:
+    name: loss
     params:
       focus: medium
       score_ascending: true  # Explicit direction for medium focus; low/high infer it.
-      score_batch_size: 1
-  delta_loss:
-    params:
-      window_size: 0.2
-      score_batch_size: 1
+      score_batch_size: 8
   adapt_inf:
+    name: adapt_inf
     params:
       num_clusters: 10
       cluster_grid: [5, 10, 15, 20, 25, 30, 35, 40, 45, 50]
@@ -20,76 +33,97 @@ selectors:
       projection_seed: 0
       histogram_bins: 50
       seed: 42
+
 mixers:
-  static:
-    params:
-      proportions: [0.5, 0.5]  # Example for two domains, in training dataset order.
-  random:
-    params:
-      seed: 42
   odm:
+    name: odm
     params:
       alpha: 0.9
-      warmup_steps: 22
+      warmup_steps: null                  # Automatically inherits stage warmup_step (22 -> 5 active updates).
       reward_scale: 15.0
       min_exploration_rate: 0.03
-      initial_proportions: [0.5, 0.5]
+      reward_update_mode: per_step_domain # Updates all 5 domains every step from detached per-sample losses.
+      initial_proportions: null           # Uses `init_mixture_proportions` from training YAML, or uniform 1/K.
+  static:
+    name: static
+    params:
+      proportions: null
+  random:
+    name: random
+    params:
+      seed: 42
+
 reorders:
   lego_selector_folding:
+    name: lego_selector_folding
     params:
       kind: dynamic
       apply_at: index
       pattern: folding
+      polarity: higher_later
+      ascending: true
       pattern_params:
         layers: 2
       score_source: selector_score
       score_params:
-        fallback: model_loss  # Random / first DeltaLoss call: raw loss ascending.
+        fallback: model_loss  # Used for dynamic_presel, no-selector runs, random, or first DeltaLoss step.
       reorder_every: 1
       consume_once: true
       seed: 42
       window_size: 0
-# In LEGO, multimodal_loss counts its refresh interval from the weighter stage warmup_step.
+
+# Weighters count refresh_interval from the stage warmup_step (22) and default to 3%-interval normalization.
+# `multimodal_adapt` supports `mode: unified | reproduce | custom`:
+#   - unified   : LEGO/v2 unified 3%-interval scoring & normalization (refresh_interval=142, norm_scope=interval)
+#   - reproduce : paper/prior online setting (refresh_interval=50, per-batch normalization or raw sigmoid)
+#   - custom    : honor explicit `refresh_interval` and `norm_scope`
 weighters:
-  multimodal_loss:
-    params:
-      refresh_interval: 142
-      delta: 1.0
-      score_batch_size: 1
-      score_num_workers: 0
-      loss_reduction: token
-  multimodal_deltaloss:
-    params:
-      refresh_interval: 142
-      delta: 1.0
-      score_batch_size: 1
-      score_num_workers: 0
-      loss_reduction: token
   multimodal_adapt:
+    name: multimodal_adapt
     params:
-      refresh_interval: 50
-      anchor_batch_size: 1
+      mode: unified
+      anchor_batch_size: 8
+      score_batch_size: 8
+      score_num_workers: 2
       tau: 1.0
       pool: all
       weight_norm: mean1
       clip: null
+  multimodal_loss:
+    name: multimodal_loss
+    params:
+      refresh_interval: 142
+      delta: 1.0
+      score_batch_size: 8
+      score_num_workers: 2
+      loss_reduction: token
+      norm_scope: interval
+  multimodal_deltaloss:
+    name: multimodal_deltaloss
+    params:
+      refresh_interval: 142
+      delta: 1.0
+      score_batch_size: 8
+      score_num_workers: 2
+      loss_reduction: token
+      norm_scope: interval
 
 pipelines:
   multimodal_lego:
+    name: multimodal_lego
     params:
-      score_sharing: shared  # selector_score reuses selection in both modes; this switch controls raw-loss caches.
-      score_batch_size: 1
-      score_num_workers: 0
+      score_sharing: shared  # Shares ScoreBoard(loss_full) across selector, reorder, and weighter.
+      score_batch_size: 8
+      score_num_workers: 2
       seed: 42
       stages:
         - family: selector
-          component: loss
-          mode: filter
-          keep_ratio: 0.5
+          component: dynamic_presel   # or delta_loss
+          mode: draw                  # exact 3% (18,176 samples) per 142-step interval
           warmup_step: 22
           every: 142
         - family: mixer
-          component: static
+          component: odm
           warmup_step: 22
           every: 142
         - family: reorder
@@ -97,5 +131,5 @@ pipelines:
           warmup_step: 22
           every: 142
         - family: weighter
-          component: multimodal_loss
+          component: multimodal_adapt
           warmup_step: 22

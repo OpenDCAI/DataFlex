@@ -38,8 +38,11 @@ ddp_timeout: 180000000
 train_type: dynamic_weight
 components_cfg_file: src/dataflex/configs/components.yaml
 component_name: multimodal_loss
-warmup_step: 0
-train_step: 500
+warmup_step: 22
+update_step: 142
+update_times: 5
+train_step: 732
+max_steps: 732
 
 load_best_model_at_end: false
 eval_strategy: "no"
