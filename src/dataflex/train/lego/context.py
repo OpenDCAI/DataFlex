@@ -51,6 +51,10 @@ class PlanContext:
 
     # ---- shared services ----
     scoreboard: Any = None
+    index_stream: Any = None
+    #: Indices planned for the active training interval (e.g. the upcoming 3%
+    #: slice), used by interval-scoped weighters for scoring and normalization.
+    active_indices: Optional[np.ndarray] = None
 
     #: Free-form signals recorded by the trainer (grad_norm, learning_rate, ...).
     signals: Dict[str, Any] = field(default_factory=dict)
@@ -79,6 +83,13 @@ class PlanContext:
         belong to the Trainer. Explicit overrides describe planning boundaries.
         """
         dataset = trainer.train_dataset
+        active_indices = getattr(trainer, "_active_indices", None)
+        if active_indices is None:
+            active_plan = getattr(trainer, "_active_plan", None)
+            if active_plan is not None:
+                active_indices = active_plan.indices
+        pipeline = getattr(trainer, "pipeline", None)
+        index_stream = getattr(pipeline, "index_stream", None) or getattr(trainer, "_index_stream", None)
         values = dict(
             dataset=dataset,
             dataset_size=len(dataset) if dataset is not None else 0,
@@ -91,6 +102,8 @@ class PlanContext:
             step_id=trainer.state.global_step,
             update_times=getattr(getattr(trainer, "finetuning_args", None), "update_times", 1),
             batch=batch,
+            index_stream=index_stream,
+            active_indices=np.asarray(active_indices, dtype=np.int64) if active_indices is not None else None,
         )
         values.update(overrides)
         return cls(**values)

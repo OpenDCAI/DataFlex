@@ -38,7 +38,9 @@ two-out contract, but changing data is not its advertised purpose, so it is the
 first thing to re-check on a transformers upgrade.
 """
 
-from typing import Any, List, Optional
+from typing import Any, List, Optional, Sequence
+
+import numpy as np
 
 from dataflex.utils.logging import logger
 
@@ -47,6 +49,69 @@ from dataflex.utils.logging import logger
 #: restriction applies -- the mixture path swaps `self.train_dataset` wholesale
 #: instead of narrowing it, so there are no indices to hand back.
 WHOLE_DATASET = object()
+
+
+class SeededIndexStream:
+    """Deterministic single-permutation cursor over ``[0, dataset_size)``.
+
+    Draws contiguous, non-overlapping slices from one seeded permutation before
+    rolling over to the next epoch, preventing cross-interval duplicate draws
+    and multi-seed drift when no dynamic selector or mixer narrows the pool.
+    """
+
+    def __init__(self, dataset_size: int, seed: int = 42):
+        self.dataset_size = int(dataset_size)
+        self.seed = int(seed)
+        self._epoch = 0
+        self._cursor = 0
+        self._perm: Optional[np.ndarray] = None
+
+    def _ensure_perm(self) -> np.ndarray:
+        if self._perm is None or len(self._perm) != self.dataset_size:
+            rng = np.random.default_rng(self.seed + self._epoch)
+            self._perm = rng.permutation(self.dataset_size).astype(np.int64)
+        return self._perm
+
+    def take(self, num_samples: int) -> List[int]:
+        num_samples = int(num_samples)
+        if num_samples <= 0 or self.dataset_size <= 0:
+            return []
+        out: List[int] = []
+        while len(out) < num_samples:
+            perm = self._ensure_perm()
+            if self._cursor >= self.dataset_size:
+                self._epoch += 1
+                self._cursor = 0
+                self._perm = None
+                perm = self._ensure_perm()
+            need = num_samples - len(out)
+            end = min(self._cursor + need, self.dataset_size)
+            out.extend(perm[self._cursor : end].tolist())
+            self._cursor = end
+        return out
+
+    def reset(self) -> None:
+        self._epoch = 0
+        self._cursor = 0
+        self._perm = None
+
+    def state_dict(self) -> dict:
+        return {
+            "dataset_size": self.dataset_size,
+            "seed": self.seed,
+            "epoch": self._epoch,
+            "cursor": self._cursor,
+        }
+
+    def load_state_dict(self, state: dict) -> None:
+        if int(state.get("dataset_size", -1)) != self.dataset_size:
+            raise ValueError("SeededIndexStream dataset_size mismatch on checkpoint restore")
+        self.seed = int(state["seed"])
+        self._epoch = int(state["epoch"])
+        self._cursor = int(state["cursor"])
+        if self._cursor < 0 or self._cursor > self.dataset_size or self._epoch < 0:
+            raise ValueError("Invalid SeededIndexStream cursor/epoch in checkpoint")
+        self._perm = None
 
 
 def group_by_length_requested(args) -> bool:
