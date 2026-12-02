@@ -29,7 +29,20 @@ class _ReorderAsSelector:
     def __init__(self, reorder, accelerator=None):
         self.reorder = reorder
         self.accelerator = accelerator
-        self.data_collator = None  # assigned by get_train_dataloader
+        self._data_collator = getattr(reorder, "data_collator", None)
+
+    @property
+    def data_collator(self):
+        return self._data_collator
+
+    @data_collator.setter
+    def data_collator(self, value):
+        self._data_collator = value
+        setter = getattr(self.reorder, "set_data_collator", None)
+        if callable(setter):
+            setter(value)
+        else:
+            self.reorder.data_collator = value
 
     def warmup(self, num_samples: int, replacement: bool = False) -> List[int]:
         # The base Selector.warmup samples randomly with replacement, which for a

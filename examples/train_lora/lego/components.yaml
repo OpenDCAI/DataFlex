@@ -54,6 +54,40 @@ mixers:
       seed: 42
 
 reorders:
+  lego_selector_sorting:
+    name: lego_selector_sorting
+    params:
+      kind: dynamic
+      apply_at: index
+      pattern: sorting
+      polarity: higher_later
+      ascending: true
+      score_source: selector_score
+      score_params:
+        fallback: model_loss
+      reorder_every: 1
+      consume_once: true
+      seed: 42
+      window_size: 0
+  lego_selector_segment:
+    name: lego_selector_segment
+    params:
+      kind: dynamic
+      apply_at: index
+      pattern: segment
+      polarity: higher_later
+      pattern_params:
+        x_pct: 10
+        y_pct: 10
+        front_is_high: false
+        back_is_high: true
+      score_source: selector_score
+      score_params:
+        fallback: model_loss
+      reorder_every: 1
+      consume_once: true
+      seed: 42
+      window_size: 0
   lego_selector_folding:
     name: lego_selector_folding
     params:
@@ -67,6 +101,61 @@ reorders:
       score_source: selector_score
       score_params:
         fallback: model_loss  # Used for dynamic_presel, no-selector runs, random, or first DeltaLoss step.
+      reorder_every: 1
+      consume_once: true
+      seed: 42
+      window_size: 0
+  lego_selector_zigzag:
+    name: lego_selector_zigzag
+    params:
+      kind: dynamic
+      apply_at: index
+      pattern: zigzag
+      polarity: higher_later
+      ascending: true
+      pattern_params:
+        layers: 2
+      score_source: selector_score
+      score_params:
+        fallback: model_loss
+      reorder_every: 1
+      consume_once: true
+      seed: 42
+      window_size: 0
+  lego_selector_stair:
+    name: lego_selector_stair
+    params:
+      kind: dynamic
+      apply_at: index
+      pattern: stair
+      polarity: higher_later
+      ascending: true
+      pattern_params:
+        num_sections: 2
+        folding_ratio: 0.225
+        layers: 2
+      score_source: selector_score
+      score_params:
+        fallback: model_loss
+      reorder_every: 1
+      consume_once: true
+      seed: 42
+      window_size: 0
+  lego_selector_saw:
+    name: lego_selector_saw
+    params:
+      kind: dynamic
+      apply_at: index
+      pattern: saw
+      polarity: higher_later
+      ascending: true
+      pattern_params:
+        num_sections: 3
+        folding_ratio: 0.075
+        layers: 2
+      score_source: selector_score
+      score_params:
+        fallback: model_loss
       reorder_every: 1
       consume_once: true
       seed: 42

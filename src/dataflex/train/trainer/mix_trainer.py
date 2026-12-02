@@ -290,16 +290,16 @@ class MixTrainer(DataflexTrainerMixin, CustomSeq2SeqTrainer):
         if self.label_smoother is not None:
             per_sample_loss = self.label_smoother(outputs, labels, shift_labels=True)
         else:
-            shift_logits = logits[..., :-1, :].contiguous()
+            shift_logits = logits[..., :-1, :].float().contiguous()
             shift_labels = labels[..., 1:].contiguous()
             loss_fct = torch.nn.CrossEntropyLoss(reduction='none', ignore_index=-100)
             per_token_loss = loss_fct(
-                shift_logits.view(-1, shift_logits.size(-1)), shift_labels.view(-1)
+                shift_logits.view(-1, shift_logits.size(-1)), shift_labels.view(-1).long()
             ).view(shift_labels.size())
             valid_mask = (shift_labels != -100)
             per_sample_loss = (
                 (per_token_loss * valid_mask.float()).sum(dim=1) / valid_mask.sum(dim=1).clamp(min=1)
-            )
+            ).to(logits.dtype)
 
         domain_weights_tensor = torch.tensor(
             domain_weights, dtype=per_sample_loss.dtype, device=per_sample_loss.device

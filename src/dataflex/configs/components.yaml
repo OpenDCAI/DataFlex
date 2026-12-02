@@ -511,8 +511,81 @@ reorders:
 
   # ---------- Dynamic: score with the current model ----------
 
-  # Every update interval, score the remaining samples with the current model and reorder.
-  # Note the semantic: the scores here are loss, representing "how difficult" currently, not "how high the quality". So this is a difficulty course (higher_later = high loss at the tail), not a replication of the paper's numbers - the paper uses quality scores. To align with the paper, please use the static presets above with real quality scores.
+  # Every update interval, score the upcoming interval slice (`pool_scope: interval`, e.g. 3%)
+  # with the current model (text LLM or multimodal VLM) and apply the curriculum pattern.
+  dynamic_sorting:
+    name: dynamic_sorting
+    params:
+      kind: dynamic
+      pattern: sorting
+      polarity: higher_later
+      ascending: true
+      window_size: 0
+      seed: 42
+      score_source: model_loss
+      score_params:
+        batch_size: 8
+        num_workers: 2
+      reorder_every: 1
+      consume_once: true
+
+  dynamic_segment:
+    name: dynamic_segment
+    params:
+      kind: dynamic
+      pattern: segment
+      polarity: higher_later
+      seed: 42
+      pattern_params:
+        x_pct: 10
+        y_pct: 10
+        front_is_high: false
+        back_is_high: true
+      score_source: model_loss
+      score_params:
+        batch_size: 8
+        num_workers: 2
+      reorder_every: 1
+      consume_once: true
+
+  dynamic_zigzag:
+    name: dynamic_zigzag
+    params:
+      kind: dynamic
+      pattern: zigzag
+      polarity: higher_later
+      ascending: true
+      window_size: 0
+      seed: 42
+      pattern_params:
+        layers: 2
+      score_source: model_loss
+      score_params:
+        batch_size: 8
+        num_workers: 2
+      reorder_every: 1
+      consume_once: true
+
+  dynamic_stair:
+    name: dynamic_stair
+    params:
+      kind: dynamic
+      pattern: stair
+      polarity: higher_later
+      ascending: true
+      window_size: 0
+      seed: 42
+      pattern_params:
+        num_sections: 2
+        folding_ratio: 0.225
+        layers: 2
+      score_source: model_loss
+      score_params:
+        batch_size: 8
+        num_workers: 2
+      reorder_every: 1
+      consume_once: true
+
   dynamic_saw:
     name: dynamic_saw
     params:
@@ -530,12 +603,48 @@ reorders:
       score_params:
         batch_size: 8         # LossSelector uses 1, here we score more samples in batch for faster computation
         num_workers: 2
-        max_samples: 20000    # only score this many samples, to control the forward overhead per round
       reorder_every: 1        # re-score every k update intervals
       consume_once: true      # remove the samples sent out to ensure single-round semantic
 
-  # Exact-loss version for LEGO shared/independent comparisons. The standalone
-  # dynamic_saw preset above retains its optional scoring approximation.
+  # Exact-loss LEGO presets: reuse upstream loss/delta_loss selector scores when present,
+  # and automatically fall back to shared ScoreBoard(loss_full) on the 3% interval for
+  # dynamic_presel or no-selector pipelines (works seamlessly on both text and multimodal).
+  lego_selector_sorting:
+    name: lego_selector_sorting
+    params:
+      kind: dynamic
+      apply_at: index
+      pattern: sorting
+      polarity: higher_later
+      ascending: true
+      score_source: selector_score
+      score_params:
+        fallback: model_loss
+      reorder_every: 1
+      consume_once: true
+      seed: 42
+      window_size: 0
+
+  lego_selector_segment:
+    name: lego_selector_segment
+    params:
+      kind: dynamic
+      apply_at: index
+      pattern: segment
+      polarity: higher_later
+      pattern_params:
+        x_pct: 10
+        y_pct: 10
+        front_is_high: false
+        back_is_high: true
+      score_source: selector_score
+      score_params:
+        fallback: model_loss
+      reorder_every: 1
+      consume_once: true
+      seed: 42
+      window_size: 0
+
   lego_selector_folding:
     name: lego_selector_folding
     params:
@@ -549,6 +658,64 @@ reorders:
       score_source: selector_score
       score_params:
         fallback: model_loss  # Used for dynamic_presel, no-selector runs, random, or first DeltaLoss step.
+      reorder_every: 1
+      consume_once: true
+      seed: 42
+      window_size: 0
+
+  lego_selector_zigzag:
+    name: lego_selector_zigzag
+    params:
+      kind: dynamic
+      apply_at: index
+      pattern: zigzag
+      polarity: higher_later
+      ascending: true
+      pattern_params:
+        layers: 2
+      score_source: selector_score
+      score_params:
+        fallback: model_loss
+      reorder_every: 1
+      consume_once: true
+      seed: 42
+      window_size: 0
+
+  lego_selector_stair:
+    name: lego_selector_stair
+    params:
+      kind: dynamic
+      apply_at: index
+      pattern: stair
+      polarity: higher_later
+      ascending: true
+      pattern_params:
+        num_sections: 2
+        folding_ratio: 0.225
+        layers: 2
+      score_source: selector_score
+      score_params:
+        fallback: model_loss
+      reorder_every: 1
+      consume_once: true
+      seed: 42
+      window_size: 0
+
+  lego_selector_saw:
+    name: lego_selector_saw
+    params:
+      kind: dynamic
+      apply_at: index
+      pattern: saw
+      polarity: higher_later
+      ascending: true
+      pattern_params:
+        num_sections: 3
+        folding_ratio: 0.075
+        layers: 2
+      score_source: selector_score
+      score_params:
+        fallback: model_loss
       reorder_every: 1
       consume_once: true
       seed: 42
@@ -582,11 +749,11 @@ reorders:
       ascending: true
       seed: 42
       pattern_params:
-        layers: 3
+        layers: 2
       score_source: model_loss
       score_params:
         batch_size: 8
-        max_samples: 20000
+        num_workers: 2
       reorder_every: 1
       consume_once: true
 

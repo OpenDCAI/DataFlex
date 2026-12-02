@@ -1,15 +1,43 @@
-from dataflex.core.registry import register_mixer
-from dataflex.utils.logging import logger
-from .base_mixer import Mixer
+from contextlib import nullcontext
+import os
+
 import numpy as np
 import torch
-import os
-from contextlib import nullcontext
+import torch.distributed as dist
+
+from dataflex.core.registry import register_mixer
+from dataflex.train.data.loader import split_batch
+from dataflex.utils.logging import logger
+from dataflex.utils.multimodal_scoring import move_to_device, scoring_state
+from .base_mixer import Mixer
+
+
+def _is_multimodal_config(cfg) -> bool:
+    if cfg is None:
+        return False
+    if hasattr(cfg, "vision_config"):
+        return True
+    if getattr(cfg, "image_token_id", None) is not None or getattr(cfg, "image_token_index", None) is not None:
+        return True
+    archs = getattr(cfg, "architectures", None) or []
+    return any(
+        tok in arch for arch in archs for tok in ("ForConditionalGeneration", "Vision2Seq", "ImageText", "VL")
+    )
+
+
+def _instantiate_pretrained_model(model_path: str, dtype):
+    from transformers import AutoConfig, AutoModelForCausalLM, AutoModelForImageTextToText
+
+    cfg = AutoConfig.from_pretrained(model_path, trust_remote_code=True)
+    auto_cls = AutoModelForImageTextToText if _is_multimodal_config(cfg) else AutoModelForCausalLM
+    return auto_cls.from_pretrained(model_path, torch_dtype=dtype, trust_remote_code=True)
+
 
 @register_mixer("doremi")
 class DoremiMixer(Mixer):
     def __init__(self, mixture_manager, reference_model_path=None, reweight_eta=1.0, reweight_eps=1e-3, 
-                 accelerator=None, output_dir=None, dataset=None, data_collator=None, **kwargs):
+                 accelerator=None, output_dir=None, dataset=None, data_collator=None,
+                 reference_model=None, **kwargs):
         super().__init__(mixture_manager)
         self.reference_model_path = reference_model_path
         self.reweight_eta = float(reweight_eta)
@@ -25,8 +53,8 @@ class DoremiMixer(Mixer):
         self.weight_history = []
         self.step_history = []
         
-        self.reference_model = None
-        self.reference_model_loaded = False
+        self.reference_model = reference_model
+        self.reference_model_loaded = reference_model is not None
         
         # Check for DeepSpeed ZeRO-3 which requires special handling
         self.using_deepspeed_zero3 = False
@@ -50,27 +78,58 @@ class DoremiMixer(Mixer):
         if self.reference_model_loaded:
             return
         
-        if self.reference_model_path is None or not os.path.exists(self.reference_model_path):
+        if self.reference_model_path is None:
+            self.reference_model_loaded = True
+            return
+        if not os.path.exists(self.reference_model_path):
+            logger.warning(
+                f"[DoremiMixer] reference_model_path '{self.reference_model_path}' does not exist; "
+                f"proceeding without reference model (raw domain loss DRO)."
+            )
             self.reference_model_loaded = True
             return
         
         try:
-            from transformers import AutoModelForCausalLM
-            self.reference_model = AutoModelForCausalLM.from_pretrained(
-                self.reference_model_path,
-                torch_dtype=proxy_model.dtype if hasattr(proxy_model, 'dtype') else torch.float32,
-                trust_remote_code=True
+            from transformers.integrations.deepspeed import (
+                is_deepspeed_zero3_enabled,
+                set_hf_deepspeed_config,
+                unset_hf_deepspeed_config,
             )
-            device = next(proxy_model.parameters()).device
-            self.reference_model = self.reference_model.to(device)
+            from transformers.utils.peft_utils import find_adapter_config_file
+
+            first_param = next(proxy_model.parameters())
+            device = first_param.device
+            dtype = first_param.dtype
+
+            ds_config = None
+            if is_deepspeed_zero3_enabled() and self.accelerator is not None:
+                plugin = getattr(self.accelerator.state, "deepspeed_plugin", None)
+                ds_config = getattr(plugin, "hf_ds_config", None)
+                if ds_config is not None:
+                    unset_hf_deepspeed_config()
+
+            try:
+                adapter_file = find_adapter_config_file(self.reference_model_path)
+                if adapter_file is not None:
+                    from peft import PeftConfig, PeftModel
+
+                    peft_cfg = PeftConfig.from_pretrained(self.reference_model_path)
+                    base = _instantiate_pretrained_model(peft_cfg.base_model_name_or_path, dtype)
+                    ref_model = PeftModel.from_pretrained(base, self.reference_model_path, is_trainable=False)
+                else:
+                    ref_model = _instantiate_pretrained_model(self.reference_model_path, dtype)
+                self.reference_model = ref_model.to(device)
+            finally:
+                if ds_config is not None:
+                    set_hf_deepspeed_config(ds_config)
+
             self.reference_model.eval()
             for param in self.reference_model.parameters():
                 param.requires_grad = False
             
-            # Log model info
             num_params = sum(p.numel() for p in self.reference_model.parameters())
             logger.info(f"[DoremiMixer] Reference model loaded successfully with {num_params:,} parameters")
-            logger.info(f"[DoremiMixer] Reference model device: {device}, dtype: {self.reference_model.dtype}")
+            logger.info(f"[DoremiMixer] Reference model device: {device}, dtype: {dtype}")
             
             self.reference_model_loaded = True
         except Exception as e:
@@ -115,86 +174,81 @@ class DoremiMixer(Mixer):
         return model, nullcontext()
     
     def _compute_per_token_loss(self, model, batch):
-        # Algorithm 1 line 31: compute ℓ_{θ,j}(x) for each token j
-        with torch.no_grad():
-            was_training = model.training
-            model.eval()
-            
-            input_ids = batch['input_ids']
-            labels = batch.get('labels')
-            attention_mask = batch.get('attention_mask', torch.ones_like(input_ids))
-            
-            try:
-                # Prepare model for evaluation (handles DeepSpeed ZeRO-3)
-                eval_model, param_context = self._prepare_model_for_eval(model, log_info=False)
-                
-                # Prepare batch for model
-                model_batch = {
-                    'input_ids': input_ids,
-                    'attention_mask': attention_mask,
-                    'labels': labels,
-                    'return_dict': True
-                }
-                
-                # Forward pass with parameter gathering context
-                with param_context:
-                    outputs = eval_model(**model_batch)
-                logits = outputs.logits
-                
-                shift_logits = logits[..., :-1, :].contiguous()
-                shift_labels = labels[..., 1:].contiguous()
-                
-                vocab_size = shift_logits.size(-1)
-                loss_fct = torch.nn.CrossEntropyLoss(reduction='none', ignore_index=-100)
-                per_token_loss = loss_fct(shift_logits.view(-1, vocab_size), shift_labels.view(-1)).view(shift_labels.size())
-                
-                valid_mask = (shift_labels != -100)
-                
-                if was_training:
-                    model.train()
-                
-                return per_token_loss, valid_mask
-            except Exception as e:
-                if was_training:
-                    model.train()
-                logger.error(f"[DoremiMixer] Error in _compute_per_token_loss: {e}")
-                raise
+        # Algorithm 1 line 31: compute ℓ_{θ,j}(x) for each token j (retaining all vision/multimodal inputs)
+        model_inputs, _ = split_batch(batch)
+        labels = model_inputs.pop("labels", None)
+        if labels is None:
+            raise ValueError("[DoremiMixer] batch must contain 'labels' to compute per-token losses")
+        if "attention_mask" not in model_inputs and "input_ids" in model_inputs:
+            model_inputs["attention_mask"] = torch.ones_like(model_inputs["input_ids"])
+        model_inputs["use_cache"] = False
+
+        eval_model, param_context = self._prepare_model_for_eval(model, log_info=False)
+        autocast_ctx = self.accelerator.autocast() if self.accelerator is not None else nullcontext()
+
+        try:
+            with torch.no_grad(), scoring_state(eval_model), param_context, autocast_ctx:
+                outputs = eval_model(**model_inputs)
+            logits = outputs["logits"] if isinstance(outputs, dict) else outputs.logits
+
+            shift_logits = logits[..., :-1, :].float().contiguous()
+            shift_labels = labels[..., 1:].contiguous()
+
+            vocab_size = shift_logits.size(-1)
+            loss_fct = torch.nn.CrossEntropyLoss(reduction='none', ignore_index=-100)
+            per_token_loss = loss_fct(
+                shift_logits.view(-1, vocab_size), shift_labels.view(-1).long()
+            ).view(shift_labels.size())
+            valid_mask = (shift_labels != -100)
+            return per_token_loss, valid_mask
+        except Exception as e:
+            logger.error(f"[DoremiMixer] Error in _compute_per_token_loss: {e}")
+            raise
     
     def compute_batch_excess_losses(self, proxy_model, batch, domain_ids):
         # Algorithm 1 line 30-31: λ_t[i] ← (1/Σ|x|) · Σ Σ_j max{ℓ_θ,j - ℓ_ref,j, 0}
         k = len(self.mixture_manager.names)
-        perdomain_scores = np.zeros(k)
-        domain_has_data = np.zeros(k, dtype=bool)
         
         if not self.reference_model_loaded:
             self._load_reference_model(proxy_model)
         
         with torch.no_grad():
             device = next(proxy_model.parameters()).device
-            batch = {key: val.to(device) if isinstance(val, torch.Tensor) else val for key, val in batch.items()}
-            domain_ids = domain_ids.to(device)
+            batch = move_to_device(batch, device)
+            domain_ids = torch.as_tensor(domain_ids, dtype=torch.long, device=device).view(-1)
             
             proxy_token_losses, valid_mask = self._compute_per_token_loss(proxy_model, batch)
             
             if self.reference_model is not None:
-                ref_token_losses, _ = self._compute_per_token_loss(self.reference_model, batch)
+                ref_device = next(self.reference_model.parameters()).device
+                ref_batch = batch if ref_device == device else move_to_device(batch, ref_device)
+                ref_token_losses, _ = self._compute_per_token_loss(self.reference_model, ref_batch)
+                ref_token_losses = ref_token_losses.to(device=device, dtype=proxy_token_losses.dtype)
                 # CRITICAL: clip at token level THEN average
                 excess_token_losses = torch.clamp(proxy_token_losses - ref_token_losses, min=0.0)
             else:
                 excess_token_losses = proxy_token_losses
             
+            excess_sums = torch.zeros(k, dtype=torch.float64, device=device)
+            token_counts = torch.zeros(k, dtype=torch.float64, device=device)
             for domain_id in range(k):
                 domain_mask = (domain_ids == domain_id)
-                if domain_mask.sum() > 0:
+                if domain_mask.any():
                     domain_mask_expanded = domain_mask.unsqueeze(1).expand_as(excess_token_losses)
                     domain_valid_mask = valid_mask & domain_mask_expanded
-                    
-                    domain_excess_sum = (excess_token_losses * domain_valid_mask.float()).sum().item()
-                    domain_token_count = domain_valid_mask.sum().item()
-                    
-                    if domain_token_count > 0:
-                        domain_has_data[domain_id] = True
-                        perdomain_scores[domain_id] = domain_excess_sum / domain_token_count
+                    excess_sums[domain_id] = (excess_token_losses * domain_valid_mask.float()).sum(dtype=torch.float64)
+                    token_counts[domain_id] = domain_valid_mask.sum(dtype=torch.float64)
+
+            if dist.is_available() and dist.is_initialized():
+                stats = torch.stack([excess_sums, token_counts], dim=0)
+                dist.all_reduce(stats, op=dist.ReduceOp.SUM)
+                excess_sums, token_counts = stats[0], stats[1]
+
+            excess_sums_np = excess_sums.cpu().numpy()
+            token_counts_np = token_counts.cpu().numpy()
+            domain_has_data = token_counts_np > 0
+            perdomain_scores = np.zeros(k, dtype=np.float64)
+            perdomain_scores[domain_has_data] = excess_sums_np[domain_has_data] / token_counts_np[domain_has_data]
         
         return perdomain_scores, domain_has_data
     

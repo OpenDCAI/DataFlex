@@ -24,6 +24,7 @@ import json
 import math
 import os
 from abc import ABC, abstractmethod
+from contextlib import nullcontext
 from typing import Dict, List, Optional, Sequence
 
 import numpy as np
@@ -34,6 +35,7 @@ from tqdm import tqdm
 
 from dataflex.train.data.loader import split_batch
 from dataflex.utils.logging import logger
+from dataflex.utils.multimodal_scoring import move_to_device, scoring_state
 
 
 class _IndexedDataset(Dataset):
@@ -275,59 +277,70 @@ class ModelLossScoreProvider(ScoreProvider):
         return [losses.get(p, fill) for p in positions]
 
     def _compute_losses(self, model, positions: Sequence[int], step_id: int) -> Dict[int, float]:
-        was_training = model.training
-        model.eval()
+        acc = self.accelerator
+        device = acc.device if acc is not None else next(model.parameters()).device
+        autocast_ctx = acc.autocast() if acc is not None else nullcontext()
 
-        loader = DataLoader(
-            _IndexedDataset(self.dataset, positions),
-            batch_size=self.batch_size,
-            shuffle=False,
-            num_workers=self.num_workers,
-            collate_fn=_IndexedCollator(self.data_collator),
-        )
-        loader = self.accelerator.prepare(loader)
+        with scoring_state(model):
+            loader = DataLoader(
+                _IndexedDataset(self.dataset, positions),
+                batch_size=self.batch_size,
+                shuffle=False,
+                num_workers=self.num_workers,
+                collate_fn=_IndexedCollator(self.data_collator),
+            )
+            if acc is not None:
+                loader = acc.prepare(loader)
 
-        local_losses, local_indices = [], []
-        for batch in tqdm(
-            loader,
-            desc=f"[Reorder scoring @ step {step_id}]",
-            disable=not self.accelerator.is_main_process,
-            dynamic_ncols=True,
-        ):
-            idx = batch["idx"]
-            if not torch.is_tensor(idx):
-                idx = torch.tensor(idx, dtype=torch.long, device=self.accelerator.device)
-            idx = idx.view(-1).to(dtype=torch.long)
+            local_losses, local_indices = [], []
+            for batch in tqdm(
+                loader,
+                desc=f"[Reorder scoring @ step {step_id}]",
+                disable=(acc is not None and not acc.is_main_process),
+                dynamic_ncols=True,
+            ):
+                batch = move_to_device(batch, device)
+                idx = torch.as_tensor(batch["idx"], dtype=torch.long, device=device).view(-1)
+                inputs, _ = split_batch(batch)
+                labels = inputs.get("labels")
+                forward_inputs = {k: v for k, v in inputs.items() if k != "labels"}
+                forward_inputs["use_cache"] = False
+                with torch.no_grad(), autocast_ctx:
+                    if labels is None:
+                        outputs = model(**{**inputs, "use_cache": False})
+                    else:
+                        outputs = model(**forward_inputs)
+                        if getattr(outputs, "logits", None) is None:
+                            outputs = model(**{**inputs, "use_cache": False})
+                    per_sample = self._per_sample_loss(outputs, inputs)
 
-            inputs, _ = split_batch(batch)
-            with torch.no_grad():
-                outputs = model(**inputs)
-                per_sample = self._per_sample_loss(outputs, inputs)
+                local_losses.append(per_sample.to(device=device))
+                local_indices.append(idx)
 
-            local_losses.append(per_sample)
-            local_indices.append(idx)
+            if local_losses:
+                local_losses = torch.cat(local_losses, dim=0).float()
+                local_indices = torch.cat(local_indices, dim=0)
+            else:
+                local_losses = torch.zeros(0, device=device)
+                local_indices = torch.zeros(0, dtype=torch.long, device=device)
 
-        if local_losses:
-            local_losses = torch.cat(local_losses, dim=0).float()
-            local_indices = torch.cat(local_indices, dim=0)
-        else:
-            local_losses = torch.zeros(0, device=self.accelerator.device)
-            local_indices = torch.zeros(0, dtype=torch.long, device=self.accelerator.device)
-
-        all_losses = self.accelerator.gather(local_losses).detach().cpu().tolist()
-        all_indices = self.accelerator.gather(local_indices).detach().cpu().tolist()
+            if acc is not None:
+                local_losses = acc.pad_across_processes(local_losses, dim=0, pad_index=float("nan"))
+                local_indices = acc.pad_across_processes(local_indices, dim=0, pad_index=-1)
+                all_losses = acc.gather(local_losses).detach().cpu().tolist()
+                all_indices = acc.gather(local_indices).detach().cpu().tolist()
+            else:
+                all_losses = local_losses.detach().cpu().tolist()
+                all_indices = local_indices.detach().cpu().tolist()
 
         # Distributed gather pads the last batch, so the same index can come back
         # more than once. First occurrence wins, which keeps this deterministic.
         out: Dict[int, float] = {}
         for value, idx in zip(all_losses, all_indices):
-            if idx not in out and np.isfinite(value):
+            if idx >= 0 and idx not in out and np.isfinite(value):
                 out[int(idx)] = float(value)
 
-        if was_training:
-            model.train()
-
-        missing = len(positions) - len(out)
+        missing = len(set(positions) - out.keys())
         if missing > 0:
             logger.warning(f"[Dataflex][Reorder] {missing} positions produced no score; they will use the median")
         return out
@@ -339,16 +352,16 @@ class ModelLossScoreProvider(ScoreProvider):
         Falls back to the model's own scalar loss broadcast across the batch when
         logits/labels are unavailable.
         """
-        logits = getattr(outputs, "logits", None)
+        logits = outputs["logits"] if isinstance(outputs, dict) and "logits" in outputs else getattr(outputs, "logits", None)
         labels = inputs.get("labels", None)
         if logits is None or labels is None:
-            loss = getattr(outputs, "loss", None)
+            loss = outputs["loss"] if isinstance(outputs, dict) and "loss" in outputs else getattr(outputs, "loss", None)
             if loss is None:
                 raise ValueError("model returned neither logits+labels nor a loss")
             batch = next(iter(inputs.values())).size(0)
-            return loss.detach().view(1).expand(batch).clone()
+            return loss.detach().float().view(1).expand(batch).clone()
 
-        shift_logits = logits[..., :-1, :].contiguous()
+        shift_logits = logits[..., :-1, :].float().contiguous()
         shift_labels = labels[..., 1:].contiguous()
         loss_fct = torch.nn.CrossEntropyLoss(reduction="none", ignore_index=-100)
         tok_loss = loss_fct(
@@ -356,7 +369,8 @@ class ModelLossScoreProvider(ScoreProvider):
             shift_labels.view(-1).long(),
         ).view(shift_labels.size(0), -1)
         active = (shift_labels != -100).sum(dim=1)
-        return (tok_loss.sum(dim=1) / torch.clamp(active, min=1)).detach()
+        per_sample = tok_loss.sum(dim=1) / torch.clamp(active, min=1)
+        return per_sample.masked_fill(active == 0, float("nan")).detach()
 
     def describe(self) -> str:
         return f"model_loss(batch_size={self.batch_size}, max_samples={self.max_samples})"
@@ -408,12 +422,11 @@ class ModelPerplexityScoreProvider(ModelLossScoreProvider):
         return mean_nll.masked_fill(active == 0, float("nan")).detach()
 
     def _compute_losses(self, model, positions: Sequence[int], step_id: int) -> Dict[int, float]:
-        # Keep the existing ModelLossScoreProvider scoring path unchanged. PPL
-        # needs its own collator so the training collator cannot drop row IDs,
-        # and its invalid rows must be filled in PPL space.
-        was_training = model.training
-        model.eval()
-        try:
+        acc = self.accelerator
+        device = acc.device if acc is not None else next(model.parameters()).device
+        autocast_ctx = acc.autocast() if acc is not None else nullcontext()
+
+        with scoring_state(model):
             loader = DataLoader(
                 _IndexedDataset(self.dataset, positions),
                 batch_size=self.batch_size,
@@ -421,38 +434,42 @@ class ModelPerplexityScoreProvider(ModelLossScoreProvider):
                 num_workers=self.num_workers,
                 collate_fn=_IndexedCollator(self.data_collator),
             )
-            loader = self.accelerator.prepare(loader)
+            if acc is not None:
+                loader = acc.prepare(loader)
 
             local_nll, local_indices = [], []
             for batch in tqdm(
                 loader,
                 desc=f"[Reorder PPL scoring @ step {step_id}]",
-                disable=not self.accelerator.is_main_process,
+                disable=(acc is not None and not acc.is_main_process),
                 dynamic_ncols=True,
             ):
-                index = batch["idx"]
-                if not torch.is_tensor(index):
-                    index = torch.tensor(index, dtype=torch.long, device=self.accelerator.device)
+                batch = move_to_device(batch, device)
+                index = torch.as_tensor(batch["idx"], dtype=torch.long, device=device).view(-1)
                 inputs, _ = split_batch(batch)
-                with torch.no_grad():
-                    nll = self._per_sample_loss(model(**inputs), inputs)
-                local_nll.append(nll)
-                local_indices.append(index.view(-1).to(device=self.accelerator.device, dtype=torch.long))
+                forward_inputs = {k: v for k, v in inputs.items() if k != "labels"}
+                forward_inputs["use_cache"] = False
+                with torch.no_grad(), autocast_ctx:
+                    nll = self._per_sample_loss(model(**forward_inputs), inputs)
+                local_nll.append(nll.to(device=device))
+                local_indices.append(index)
 
             if local_nll:
                 local_nll = torch.cat(local_nll).float()
                 local_indices = torch.cat(local_indices)
             else:
-                local_nll = torch.zeros(0, device=self.accelerator.device)
-                local_indices = torch.zeros(0, dtype=torch.long, device=self.accelerator.device)
+                local_nll = torch.zeros(0, device=device)
+                local_indices = torch.zeros(0, dtype=torch.long, device=device)
 
-            local_nll = self.accelerator.pad_across_processes(local_nll, dim=0, pad_index=float("nan"))
-            local_indices = self.accelerator.pad_across_processes(local_indices, dim=0, pad_index=-1)
-            nll_values = self.accelerator.gather(local_nll).detach().cpu().tolist()
-            indices = self.accelerator.gather(local_indices).detach().cpu().tolist()
+            if acc is not None:
+                local_nll = acc.pad_across_processes(local_nll, dim=0, pad_index=float("nan"))
+                local_indices = acc.pad_across_processes(local_indices, dim=0, pad_index=-1)
+                nll_values = acc.gather(local_nll).detach().cpu().tolist()
+                indices = acc.gather(local_indices).detach().cpu().tolist()
+            else:
+                nll_values = local_nll.detach().cpu().tolist()
+                indices = local_indices.detach().cpu().tolist()
             return self._ppl_scores(nll_values, indices, positions)
-        finally:
-            model.train(was_training)
 
     @staticmethod
     def _ppl_scores(nll_values, indices, positions) -> Dict[int, float]:
