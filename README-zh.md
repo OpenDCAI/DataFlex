@@ -271,13 +271,15 @@ DataFlex 主要聚焦于训练过程中的数据调度。若希望构建一条�
 
 ## 📜 7. 引用
 
-DataFlex 论文已被 **NeurIPS 2026 Evaluation & Dataset Track** 录用。在正式论文集引用信息发布前，请暂时引用 arXiv 版本：
+DataFlex 论文已被 **NeurIPS 2026 Evaluation & Dataset Track** 录用。如果 DataFlex 对您的研究有所帮助，欢迎引用我们的论文：
 ```bibtex
-@article{liang2026dataflex,
-  title={DataFlex: A Unified Framework for Data-Centric Dynamic Training of Large Language Models},
-  author={Liang, Hao and Zhao, Zhengyang and Qiang, Meiyi and Chen, Mingrui and Ma, Lu and Yu, Rongyi and Feng, Hengyi and Sun, Shixuan and Meng, Zimo and Ma, Xiaochen and others},
-  journal={arXiv preprint arXiv:2603.26164},
-  year={2026}
+@inproceedings{
+  liang2026dataflex,
+  title={DataFlex: A Unified Benchmark and Evaluation Platform for Data-Centric Training of Large Language Models},
+  author={Hao Liang and Zhengyang Zhao and Mingrui Chen and Meiyi Qiang and Lu Ma and Rongyi Yu and Hengyi Feng and Shixuan Sun and Zimo Meng and Xiaochen Ma and Xuanlin Yang and Qifeng Cai and Ruichuan An and Bohan Zeng and Zhen Hao Wong and Chengyu Shen and Runming He and Zhaoyang Han and Yaowei Zheng and Fangcheng Fu and Conghui He and Bin Cui and Zhiyu Li and Weinan E and Wentao Zhang},
+  booktitle={The Fortieth Annual Conference on Neural Information Processing Systems Evaluations and Datasets Track},
+  year={2026},
+  url={https://openreview.net/forum?id=Uaf41CPesH}
 }
 
 @article{liang2026towards,

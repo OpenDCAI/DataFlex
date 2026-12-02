@@ -272,13 +272,15 @@ Our gratitude extends to all contributors in the open-source community—their e
 
 ## 📜 7. Citation
 
-The DataFlex paper has been accepted to the **NeurIPS 2026 Evaluation & Dataset Track**. Until the official proceedings citation is available, please cite the arXiv version:
+The DataFlex paper has been accepted to the **NeurIPS 2026 Evaluation & Dataset Track**. If you find DataFlex useful in your research, please consider citing our papers:
 ```bibtex
-@article{liang2026dataflex,
-  title={DataFlex: A Unified Framework for Data-Centric Dynamic Training of Large Language Models},
-  author={Liang, Hao and Zhao, Zhengyang and Qiang, Meiyi and Chen, Mingrui and Ma, Lu and Yu, Rongyi and Feng, Hengyi and Sun, Shixuan and Meng, Zimo and Ma, Xiaochen and others},
-  journal={arXiv preprint arXiv:2603.26164},
-  year={2026}
+@inproceedings{
+  liang2026dataflex,
+  title={DataFlex: A Unified Benchmark and Evaluation Platform for Data-Centric Training of Large Language Models},
+  author={Hao Liang and Zhengyang Zhao and Mingrui Chen and Meiyi Qiang and Lu Ma and Rongyi Yu and Hengyi Feng and Shixuan Sun and Zimo Meng and Xiaochen Ma and Xuanlin Yang and Qifeng Cai and Ruichuan An and Bohan Zeng and Zhen Hao Wong and Chengyu Shen and Runming He and Zhaoyang Han and Yaowei Zheng and Fangcheng Fu and Conghui He and Bin Cui and Zhiyu Li and Weinan E and Wentao Zhang},
+  booktitle={The Fortieth Annual Conference on Neural Information Processing Systems Evaluations and Datasets Track},
+  year={2026},
+  url={https://openreview.net/forum?id=Uaf41CPesH}
 }
 
 @article{liang2026towards,
