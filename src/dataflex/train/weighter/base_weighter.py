@@ -75,7 +75,10 @@ class Weighter(ABC):
         Returns:
             torch.Tensor: The per-sample loss (B,)
         """
-        shift_logits = logits[..., :-1, :].contiguous()
+        shift_logits = logits[..., :-1, :]
+        if shift_logits.dtype in (torch.float16, torch.bfloat16):
+            shift_logits = shift_logits.float()
+        shift_logits = shift_logits.contiguous()
         shift_labels = labels[..., 1:].contiguous()
         num_active = (shift_labels != ignore_index).sum(dim=1)  # (B,)
         loss_fct = torch.nn.CrossEntropyLoss(reduction="none")
