@@ -120,21 +120,8 @@ class MixedProportionManager:
             probs = np.ones_like(probs, dtype=float) / len(probs)
             self.probs = probs
 
-        # 按比例计算每个数据源的数量，使用更稳定的计算方式避免溢出
-        # 先计算每个比例对应的样本数，避免大数相乘
-        n_per = np.zeros(len(probs), dtype=np.int64)  # 使用 int64 避免溢出
-        remaining = num_samples
-
-        for i in range(len(probs) - 1):
-            # 计算当前域的样本数，取整
-            n_i = int(np.floor(num_samples * probs[i]))
-            # 确保不超过剩余样本数
-            n_i = min(n_i, remaining)
-            n_per[i] = n_i
-            remaining -= n_i
-
-        # 最后一个域得到剩余的所有样本
-        n_per[-1] = remaining
+        raw = num_samples * probs
+        n_per = np.floor(raw).astype(np.int64)
 
         # Additional safety check: ensure no negative values
         if (n_per < 0).any() or not np.all(np.isfinite(n_per)):
@@ -145,6 +132,14 @@ class MixedProportionManager:
 
         # 确保没有负数（理论上不应该发生，但作为安全检查）
         n_per = np.maximum(n_per, 0)
+
+        # Allocate rounding leftovers by largest remainder, as in MixStage.
+        # Break ties with the seeded RNG so repeated short snapshots can cover different domains.
+        remaining = num_samples - int(n_per.sum())
+        if remaining > 0:
+            fractions = raw - n_per
+            order = np.lexsort((self.rng.random(len(probs)), -fractions))
+            n_per[order[:remaining]] += 1
 
         index_table: list[tuple[int, int]] = []
 
