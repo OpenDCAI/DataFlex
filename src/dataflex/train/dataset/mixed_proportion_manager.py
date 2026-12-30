@@ -111,14 +111,37 @@ class MixedProportionManager:
             self.rng = np.random.default_rng(self._seed)
 
         sizes = np.array([self.sizes[n] for n in self.names], dtype=int)
+        if num_samples is None:
+            num_samples = int(sizes.sum())
+        else:
+            num_samples = int(num_samples)
+            if num_samples < 0:
+                raise ValueError(f"num_samples must be non-negative, got {num_samples}")
 
-        # Safety check: validate self.probs before using
-        probs = self.probs
-        if (not np.all(np.isfinite(probs))) or probs.sum() <= 0:
+        if num_samples == 0:
+            return _MixedSnapshot(self.names, self.sources, [])
+
+        active = sizes > 0
+        if not active.any():
+            raise ValueError("Cannot sample from MixedProportionManager when all source datasets are empty")
+
+        # Keep empty domains out of sampling quotas even in mixture/uniform modes.
+        probs = np.array(self.probs, dtype=float, copy=True)
+        if (not np.all(np.isfinite(probs))) or (probs < 0).any() or probs.sum() <= 0:
             if self.logger:
                 self.logger.warning("[MixedProportionManager] probs invalid, reset to uniform")
-            probs = np.ones_like(probs, dtype=float) / len(probs)
+            probs = active.astype(float) / active.sum()
             self.probs = probs
+        else:
+            probs = np.where(active, probs, 0.0)
+            active_sum = probs.sum()
+            if active_sum <= 0:
+                if self.logger:
+                    self.logger.warning("[MixedProportionManager] active domain probs sum to 0, reset to uniform")
+                probs = active.astype(float) / active.sum()
+                self.probs = probs
+            else:
+                probs = probs / active_sum
 
         raw = num_samples * probs
         n_per = np.floor(raw).astype(np.int64)
@@ -127,8 +150,11 @@ class MixedProportionManager:
         if (n_per < 0).any() or not np.all(np.isfinite(n_per)):
             if self.logger:
                 self.logger.warning("[MixedProportionManager] n_per invalid, reset to uniform allocation")
-            n_per = np.full_like(n_per, num_samples // len(n_per), dtype=int)
-            n_per[-1] += num_samples - n_per.sum()
+            active_idx = np.flatnonzero(active)
+            n_per = np.zeros_like(sizes, dtype=np.int64)
+            base, rem = divmod(num_samples, len(active_idx))
+            n_per[active_idx] = base
+            n_per[active_idx[:rem]] += 1
 
         # 确保没有负数（理论上不应该发生，但作为安全检查）
         n_per = np.maximum(n_per, 0)
@@ -137,13 +163,16 @@ class MixedProportionManager:
         # Break ties with the seeded RNG so repeated short snapshots can cover different domains.
         remaining = num_samples - int(n_per.sum())
         if remaining > 0:
-            fractions = raw - n_per
-            order = np.lexsort((self.rng.random(len(probs)), -fractions))
-            n_per[order[:remaining]] += 1
+            eligible = np.flatnonzero(probs > 0)
+            fractions = raw[eligible] - n_per[eligible]
+            order = np.lexsort((self.rng.random(len(eligible)), -fractions))
+            n_per[eligible[order[:remaining]]] += 1
 
         index_table: list[tuple[int, int]] = []
 
         for si, (name, take) in enumerate(zip(self.names, n_per)):
+            if take <= 0:
+                continue
             cap = self.sizes[name]
             # 无论 take 是否超过 cap，都直接从 0..cap-1 中抽样
             # replace=True 可以保证数量足够
