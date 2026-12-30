@@ -1,5 +1,6 @@
 from collections import Counter
 
+import pytest
 from datasets import Dataset
 
 from dataflex.train.dataset import MixedProportionManager
@@ -33,3 +34,29 @@ def test_stratified_snapshot_skips_empty_domain():
 
     snapshot = manager.rebuild(num_samples=4)
     assert Counter(row["domain_id"] for row in snapshot) == {0: 2, 1: 1, 2: 1}
+
+
+def test_mixture_and_uniform_skip_empty_domains():
+    for kwargs in (
+        {"sample_rule": "mixture", "proportions": None},
+        {"sample_rule": "mixture", "proportions": [0.7, 0.3]},
+        {"sample_rule": "uniform"},
+    ):
+        manager = MixedProportionManager(_sources(3, 0), **kwargs)
+        snapshot = manager.rebuild(num_samples=4, seed=42)
+        assert len(snapshot) == 4
+        assert all(row["domain_id"] == 0 for row in snapshot)
+
+
+def test_rebuild_defaults_num_samples_to_total_source_size():
+    manager = MixedProportionManager(_sources(3, 2), proportions=[0.6, 0.4])
+
+    snapshot = manager.rebuild()
+    assert Counter(row["domain_id"] for row in snapshot) == {0: 3, 1: 2}
+
+
+def test_rebuild_empty_sources_edge_cases():
+    manager = MixedProportionManager(_sources(0, 0), sample_rule="uniform")
+    assert len(manager.rebuild(num_samples=0)) == 0
+    with pytest.raises(ValueError, match="empty"):
+        manager.rebuild(num_samples=2)
